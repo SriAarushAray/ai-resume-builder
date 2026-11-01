@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { syncCoverLetterToFirestore } from "../utils/firestoreSync";
 
 function CoverLetterPage() {
   const navigate = useNavigate();
@@ -21,7 +22,10 @@ function CoverLetterPage() {
   const [companyName, setCompanyName] = useState("");
   const [jobTitle, setJobTitle] = useState("");
   const [jobDescription, setJobDescription] = useState("");
-  const [tone, setTone] = useState("Professional");
+  const [tone, setTone] = useState(() => {
+    const saved = localStorage.getItem("default_llm_tone") || "Professional";
+    return saved.charAt(0).toUpperCase() + saved.slice(1);
+  });
   const [generatedLetter, setGeneratedLetter] = useState("");
   const [letterName, setLetterName] = useState("Untitled Cover Letter");
   
@@ -138,6 +142,7 @@ function CoverLetterPage() {
     }
 
     localStorage.setItem(coverLettersKey, JSON.stringify(updatedLetters));
+    syncCoverLetterToFirestore(userEmail, payload);
     
     setTimeout(() => {
       setIsSaving(false);
@@ -215,7 +220,7 @@ function CoverLetterPage() {
     triggerToast("Initiated PDF print!");
   };
 
-  const tones = ["Professional", "Enthusiastic", "Creative", "Formal"];
+  const tones = ["Professional", "Friendly", "Bold", "Concise"];
 
   return (
     <div className="relative min-h-screen w-full overflow-hidden bg-gradient-to-b from-[#070b14] to-[#0a1628] text-slate-100 flex flex-col">
@@ -423,6 +428,17 @@ function CoverLetterPage() {
                 >
                   <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+                  </svg>
+                </button>
+                {/* Download PDF */}
+                <button
+                  onClick={handleDownloadPDF}
+                  disabled={!generatedLetter}
+                  className="p-2 rounded-lg bg-white/5 border border-white/[0.06] text-slate-400 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none transition-all duration-200"
+                  title="Download as PDF"
+                >
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5.586a1 1 0 0 1 .707.293l5.414 5.414a1 1 0 0 1 .293.707V19a2 2 0 0 1-2 2z" />
                   </svg>
                 </button>
               </div>

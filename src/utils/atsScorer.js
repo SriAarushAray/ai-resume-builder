@@ -35,6 +35,28 @@ function countWords(str) {
   return str.trim().split(/\s+/).filter(Boolean).length;
 }
 
+const SYNONYMS = {
+  developed: ["engineered", "implemented", "crafted", "constructed", "executed"],
+  built: ["created", "designed", "authored", "produced", "assembled"],
+  optimized: ["refined", "streamlined", "enhanced", "maximized", "boosted"],
+  led: ["managed", "guided", "directed", "spearheaded", "steered"],
+  designed: ["architected", "pioneered", "blueprinted", "conceptualized"],
+  implemented: ["deployed", "executed", "realized", "conducted"],
+  data: ["information", "analytics", "metrics", "datasets", "records"],
+  performance: ["efficiency", "throughput", "speed", "productivity", "output"],
+  project: ["initiative", "venture", "undertaking", "assignment", "program"],
+  system: ["infrastructure", "architecture", "platform", "framework", "network"],
+  work: ["labor", "efforts", "contributions", "tasks", "responsibilities"],
+  management: ["administration", "coordination", "supervision", "oversight"],
+  process: ["workflow", "procedure", "methodology", "operation"]
+};
+
+function getSynonymsFor(word) {
+  if (!word) return [];
+  const lower = word.toLowerCase();
+  return SYNONYMS[lower] || [];
+}
+
 // Gathers text segments with metadata to execute granular, context-aware checking
 function extractTextBlocks(resumeData) {
   const personal = resumeData.personal || {};
@@ -43,18 +65,34 @@ function extractTextBlocks(resumeData) {
   
   const blocks = [];
   if (personal.summary && personal.summary.trim()) {
-    blocks.push({ type: "summary", text: personal.summary, label: "Professional Summary" });
+    blocks.push({ 
+      type: "summary", 
+      text: personal.summary, 
+      label: "Professional Summary" 
+    });
   }
   
   experiences.forEach((exp, idx) => {
     const company = exp.company?.trim() || `Company #${idx + 1}`;
     if (exp.description && exp.description.trim()) {
-      blocks.push({ type: "experience", text: exp.description, label: `${company} description` });
+      blocks.push({ 
+        type: "experience", 
+        text: exp.description, 
+        label: `${company} description`, 
+        expIndex: idx, 
+        isDescription: true 
+      });
     }
     if (Array.isArray(exp.points)) {
-      exp.points.forEach((pt) => {
+      exp.points.forEach((pt, ptIdx) => {
         if (pt && pt.trim()) {
-          blocks.push({ type: "experience", text: pt, label: company });
+          blocks.push({ 
+            type: "experience", 
+            text: pt, 
+            label: company, 
+            expIndex: idx, 
+            pointIndex: ptIdx 
+          });
         }
       });
     }
@@ -63,12 +101,24 @@ function extractTextBlocks(resumeData) {
   projects.forEach((proj, idx) => {
     const title = proj.title?.trim() || `Project #${idx + 1}`;
     if (proj.description && proj.description.trim()) {
-      blocks.push({ type: "project", text: proj.description, label: `${title} description` });
+      blocks.push({ 
+        type: "project", 
+        text: proj.description, 
+        label: `${title} description`, 
+        projectIndex: idx, 
+        isDescription: true 
+      });
     }
     if (Array.isArray(proj.points)) {
-      proj.points.forEach((pt) => {
+      proj.points.forEach((pt, ptIdx) => {
         if (pt && pt.trim()) {
-          blocks.push({ type: "project", text: pt, label: title });
+          blocks.push({ 
+            type: "project", 
+            text: pt, 
+            label: title, 
+            projectIndex: idx, 
+            pointIndex: ptIdx 
+          });
         }
       });
     }
@@ -77,13 +127,32 @@ function extractTextBlocks(resumeData) {
   return blocks;
 }
 
+function isResumeEmpty(resumeData) {
+  if (!resumeData) return true;
+  
+  const personal = resumeData.personal || {};
+  const skills = resumeData.skills || [];
+  const education = resumeData.education || {};
+  const experiences = resumeData.experiences || [];
+  const projects = resumeData.projects || [];
+  
+  const hasPersonal = !!(personal.fullName?.trim() || personal.email?.trim() || personal.phone?.trim() || personal.location?.trim() || personal.summary?.trim() || personal.linkedin?.trim() || personal.github?.trim() || personal.portfolio?.trim());
+  const hasSkills = skills.length > 0;
+  const hasEducation = !!(education.college?.trim() || education.degree?.trim());
+  const hasExperiences = experiences.length > 0 && experiences.some(e => e.company?.trim() || e.role?.trim() || e.summary?.trim() || (e.points && e.points.some(p => p?.trim())));
+  const hasProjects = projects.length > 0 && projects.some(p => p.title?.trim() || p.technologies?.trim() || p.description?.trim() || (p.points && p.points.some(pt => pt?.trim())));
+
+  return !hasPersonal && !hasSkills && !hasEducation && !hasExperiences && !hasProjects;
+}
+
 export function calculateAtsScore(resumeData) {
-  if (!resumeData) return 0;
+  if (!resumeData || isResumeEmpty(resumeData)) return 0;
 
   const personal = resumeData.personal || {};
   const skills = resumeData.skills || [];
   const education = resumeData.education || {};
   const experiences = resumeData.experiences || [];
+  const projects = resumeData.projects || [];
 
   let contentScore = 100;
   let sectionsScore = 0;
@@ -145,17 +214,49 @@ export function calculateAtsScore(resumeData) {
   });
   const spellingDeduction = Math.min(20, spellingErrorsCount * 10);
 
-  contentScore = Math.max(0, 100 - impactDeduction - repetitionDeduction - spellingDeduction);
+  const rawContentScore = Math.max(0, 100 - impactDeduction - repetitionDeduction - spellingDeduction);
+
+  // Scale content quality score by actual content presence (blocks & word count)
+  let wordCount = 0;
+  textBlocks.forEach(b => {
+    wordCount += b.text.trim().split(/\s+/).filter(Boolean).length;
+  });
+  const totalBlocks = textBlocks.length;
+  const contentCompleteness = Math.min(1.0, (totalBlocks / 6) * 0.5 + (wordCount / 300) * 0.5);
+  contentScore = rawContentScore * contentCompleteness;
 
   // ─── 2. SECTIONS SCORE (30% weight) ───
   let sectionsCount = 0;
   const maxSections = 5;
   
-  if (personal.fullName && personal.email && personal.phone && personal.location) sectionsCount++;
-  if (personal.summary && personal.summary.trim().length > 15) sectionsCount++;
-  if (skills.length >= 5) sectionsCount++;
-  if (education.college && education.degree) sectionsCount++;
-  if (experiences.length > 0) sectionsCount++;
+  // Section 1: Personal details completeness (0.25 points per field)
+  let personalCount = 0;
+  if (personal.fullName?.trim()) personalCount++;
+  if (personal.email?.trim()) personalCount++;
+  if (personal.phone?.trim()) personalCount++;
+  if (personal.location?.trim()) personalCount++;
+  sectionsCount += personalCount / 4;
+
+  // Section 2: Summary profile length-based completeness
+  if (personal.summary?.trim()) {
+    sectionsCount += Math.min(1.0, personal.summary.trim().length / 100);
+  }
+
+  // Section 3: Skills completeness (scales up to 5 skills)
+  if (skills.length > 0) {
+    sectionsCount += Math.min(1.0, skills.length / 5);
+  }
+
+  // Section 4: Education completeness (0.5 points per field)
+  let eduCount = 0;
+  if (education.college?.trim()) eduCount++;
+  if (education.degree?.trim()) eduCount++;
+  sectionsCount += eduCount / 2;
+
+  // Section 5: Experience and Projects completeness
+  const expCount = experiences.filter(e => e.company?.trim() || e.role?.trim()).length;
+  const projCount = projects.filter(p => p.title?.trim()).length;
+  sectionsCount += Math.min(1.0, (expCount * 0.5) + (projCount * 0.5));
 
   sectionsScore = (sectionsCount / maxSections) * 100;
 
@@ -164,22 +265,36 @@ export function calculateAtsScore(resumeData) {
   const maxEssentials = 4;
 
   // Social Links
-  if (personal.linkedin && (personal.github || personal.portfolio)) essentialsCount++;
+  let socialPoints = 0;
+  if (personal.linkedin?.trim()) socialPoints += 0.5;
+  if (personal.github?.trim() || personal.portfolio?.trim()) socialPoints += 0.5;
+  essentialsCount += socialPoints;
   
-  // Word Count Range (300 to 700 words is standard for 1 page)
-  let wordCount = 0;
-  textBlocks.forEach(b => {
-    wordCount += b.text.trim().split(/\s+/).filter(Boolean).length;
-  });
-  if (wordCount >= 250 && wordCount <= 750) essentialsCount++;
+  // Word Count Range
+  if (wordCount > 0) {
+    if (wordCount >= 250 && wordCount <= 750) {
+      essentialsCount += 1.0;
+    } else if (wordCount < 250) {
+      essentialsCount += wordCount / 250;
+    } else {
+      essentialsCount += Math.max(0, 1.0 - ((wordCount - 750) / 750));
+    }
+  }
+
+  // Layout parameters scaled by layoutScale to avoid free points on empty resumes
+  const layoutScale = Math.min(1.0, wordCount / 100);
 
   // Font size settings
   const fontSize = parseInt(resumeData.fontSettings?.size || "10", 10);
-  if (fontSize >= 9 && fontSize <= 12) essentialsCount++;
+  if (fontSize >= 9 && fontSize <= 12) {
+    essentialsCount += 1.0 * layoutScale;
+  }
 
   // Line spacing
   const lineSpacing = resumeData.layoutSettings?.lineSpacing ?? 4;
-  if (lineSpacing >= 2 && lineSpacing <= 8) essentialsCount++;
+  if (lineSpacing >= 2 && lineSpacing <= 8) {
+    essentialsCount += 1.0 * layoutScale;
+  }
 
   essentialsScore = (essentialsCount / maxEssentials) * 100;
 
@@ -220,7 +335,13 @@ export function getAtsSuggestions(resumeData) {
         id: `quantify_impact_${idx}`,
         text: `Under "${block.label}", bullet point lacks metrics: "${truncated}". Add a number, percent (%), or dollar value to prove impact.`,
         impact: "High",
-        type: "Content"
+        type: "Content",
+        blockText: block.text,
+        blockType: block.type,
+        expIndex: block.expIndex,
+        projectIndex: block.projectIndex,
+        pointIndex: block.pointIndex,
+        isDescription: block.isDescription
       });
     });
     if (nonQuantifiedBlocks.length > 2) {
@@ -253,7 +374,9 @@ export function getAtsSuggestions(resumeData) {
         id: `repetition_${word}`,
         text: `The word "${word}" is repeated ${count} times. Vary your vocabulary with synonyms (e.g. built, engineered, orchestrated).`,
         impact: "Low",
-        type: "Content"
+        type: "Content",
+        word: word,
+        synonyms: getSynonymsFor(word)
       });
     });
   }
@@ -287,7 +410,8 @@ export function getAtsSuggestions(resumeData) {
       id: "spelling_double_spaces",
       text: "Remove double spaces found in your descriptions to maintain clean spacing.",
       impact: "Low",
-      type: "Content"
+      type: "Content",
+      fixType: "double_spaces"
     });
   }
   if (doubleWordTypos.length > 0) {
@@ -295,7 +419,8 @@ export function getAtsSuggestions(resumeData) {
       id: "spelling_double_words",
       text: `Remove duplicated adjacent words: ${Array.from(new Set(doubleWordTypos)).slice(0, 2).join(", ")}.`,
       impact: "High",
-      type: "Content"
+      type: "Content",
+      fixType: "double_words"
     });
   }
   if (techCapitalTypos.length > 0) {
@@ -304,7 +429,9 @@ export function getAtsSuggestions(resumeData) {
       id: "spelling_tech_capitalization",
       text: `Use standard capitalization: ${uniqueCapitalTypos.slice(0, 3).join(", ")}.`,
       impact: "Medium",
-      type: "Content"
+      type: "Content",
+      fixType: "tech_capitalization",
+      typos: uniqueCapitalTypos.map(t => t.match(/"([^"]+)"/)?.[1] || t)
     });
   }
 
@@ -314,7 +441,8 @@ export function getAtsSuggestions(resumeData) {
       id: "sec_name",
       text: "Essential Section missing: Your full name.",
       impact: "High",
-      type: "Sections"
+      type: "Sections",
+      targetStep: 0
     });
   }
   if (!personal.email) {
@@ -322,7 +450,8 @@ export function getAtsSuggestions(resumeData) {
       id: "sec_email",
       text: "Essential Section missing: A professional email address.",
       impact: "High",
-      type: "Sections"
+      type: "Sections",
+      targetStep: 0
     });
   } else {
     const unprofessionalKeywords = ["cool", "sexy", "gamer", "boy", "girl", "love", "king", "queen", "boss", "devil", "angel", "sweet", "hot", "cute", "magic", "rockstar", "ninja", "hacker"];
@@ -333,7 +462,8 @@ export function getAtsSuggestions(resumeData) {
         id: "ess_email_professional",
         text: `Your email address "${personal.email}" contains informal/slang keywords. We recommend using a clean, name-based email address.`,
         impact: "Medium",
-        type: "ATS Essentials"
+        type: "ATS Essentials",
+        targetStep: 0
       });
     }
   }
@@ -342,7 +472,8 @@ export function getAtsSuggestions(resumeData) {
       id: "sec_contact",
       text: "Essential Section incomplete: Add both phone number and location.",
       impact: "Medium",
-      type: "Sections"
+      type: "Sections",
+      targetStep: 0
     });
   }
   if (!personal.summary || personal.summary.trim().length < 15) {
@@ -350,7 +481,8 @@ export function getAtsSuggestions(resumeData) {
       id: "sec_summary",
       text: "Essential Section missing: Professional summary profile.",
       impact: "High",
-      type: "Sections"
+      type: "Sections",
+      targetStep: 0
     });
   }
   if (skills.length === 0) {
@@ -358,14 +490,16 @@ export function getAtsSuggestions(resumeData) {
       id: "sec_skills",
       text: "Essential Section missing: Technical skills keywords list.",
       impact: "High",
-      type: "Sections"
+      type: "Sections",
+      targetStep: 1
     });
   } else if (skills.length < 5) {
     suggestions.push({
       id: "sec_skills_low",
       text: `Skills section is brief (${skills.length} added). Add at least 5 relevant keywords.`,
       impact: "Medium",
-      type: "Sections"
+      type: "Sections",
+      targetStep: 1
     });
   }
   if (!education.college || !education.degree) {
@@ -373,7 +507,8 @@ export function getAtsSuggestions(resumeData) {
       id: "sec_education",
       text: "Essential Section missing: College/Institution degree.",
       impact: "High",
-      type: "Sections"
+      type: "Sections",
+      targetStep: 2
     });
   }
   if (experiences.length === 0) {
@@ -381,7 +516,8 @@ export function getAtsSuggestions(resumeData) {
       id: "sec_experience",
       text: "Essential Section missing: Professional Work Experience history.",
       impact: "High",
-      type: "Sections"
+      type: "Sections",
+      targetStep: 3
     });
   }
 
@@ -391,7 +527,8 @@ export function getAtsSuggestions(resumeData) {
       id: "ess_linkedin",
       text: "Include your LinkedIn URL in the header for quick online profiles review.",
       impact: "Medium",
-      type: "ATS Essentials"
+      type: "ATS Essentials",
+      targetStep: 0
     });
   }
   if (!personal.github && !personal.portfolio) {
@@ -399,7 +536,8 @@ export function getAtsSuggestions(resumeData) {
       id: "ess_portfolio",
       text: "Provide a GitHub or Portfolio URL to showcase project code and live samples.",
       impact: "Medium",
-      type: "ATS Essentials"
+      type: "ATS Essentials",
+      targetStep: 0
     });
   }
 
@@ -410,7 +548,8 @@ export function getAtsSuggestions(resumeData) {
         id: `ess_fulllink_${name.toLowerCase()}`,
         text: `Use a complete URL for your ${name} link (starting with https://). This ensures proper recognition by ATS systems.`,
         impact: "Medium",
-        type: "ATS Essentials"
+        type: "ATS Essentials",
+        targetStep: 0
       });
     }
   };

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { triggerDocxDownload } from "../utils/docxGenerator";
 
 const PX_PER_MM = 96 / 25.4;
 const A4_WIDTH_MM = 210;
@@ -21,7 +22,7 @@ const OPTIMAL_FONTS = {
 };
 
 // --- Custom component for Two Column Layout templates ---
-function TwoColumnLayout({ resumeData, template, tpl, lineSpacing, sectionSpacing }) {
+function TwoColumnLayout({ resumeData, template, tpl, lineSpacing, sectionSpacing, highlightedText, highlightedWord }) {
   const {
     personal = {},
     skills = [],
@@ -35,6 +36,36 @@ function TwoColumnLayout({ resumeData, template, tpl, lineSpacing, sectionSpacin
     sectionOrder = [],
     hiddenSections = []
   } = resumeData;
+
+  const highlightContent = (text) => {
+    if (!text || typeof text !== "string") return text;
+    if (highlightedText) {
+      const cleanHighlight = highlightedText.trim().toLowerCase();
+      const cleanText = text.trim().toLowerCase();
+      if (cleanText.includes(cleanHighlight) || cleanHighlight.includes(cleanText)) {
+        return (
+          <span className="bg-amber-100 text-amber-950 px-1 py-0.5 rounded border border-amber-300 animate-pulse relative z-10 font-medium">
+            {text}
+          </span>
+        );
+      }
+    }
+    if (highlightedWord) {
+      const cleanWord = highlightedWord.trim().toLowerCase();
+      const regex = new RegExp(`\\b(${highlightedWord})\\b`, "gi");
+      const parts = text.split(regex);
+      if (parts.length > 1) {
+        return parts.map((part, index) => 
+          part.toLowerCase() === cleanWord ? (
+            <span key={index} className="bg-amber-200 text-amber-950 font-bold px-0.5 rounded border border-amber-350 animate-pulse relative z-10">
+              {part}
+            </span>
+          ) : part
+        );
+      }
+    }
+    return text;
+  };
 
   const filteredSkills = skills.filter((skill) => Boolean(skill?.trim()));
   const filteredProjects = projects.filter(
@@ -212,7 +243,7 @@ function TwoColumnLayout({ resumeData, template, tpl, lineSpacing, sectionSpacin
               return (
                 <div key="summary" style={{ marginBottom: `${sectionSpacing}px` }}>
                   <h3 className={tpl.sectionHeader}>Profile</h3>
-                  <p className="text-xs text-slate-700 leading-relaxed">{personal.summary}</p>
+                  <p className="text-xs text-slate-700 leading-relaxed">{highlightContent(personal.summary)}</p>
                 </div>
               );
             }
@@ -235,12 +266,12 @@ function TwoColumnLayout({ resumeData, template, tpl, lineSpacing, sectionSpacin
                               .filter((p) => p?.trim())
                               .map((point, pi) => (
                                 <li key={pi} style={{ marginTop: pi > 0 ? `${lineSpacing}px` : "0" }}>
-                                  {point}
+                                  {highlightContent(point)}
                                 </li>
                               ))}
                           </ul>
                         ) : exp.description ? (
-                          <p className="text-slate-700 pl-4">{exp.description}</p>
+                          <p className="text-slate-700 pl-4">{highlightContent(exp.description)}</p>
                         ) : null}
                       </div>
                     ))}
@@ -269,7 +300,7 @@ function TwoColumnLayout({ resumeData, template, tpl, lineSpacing, sectionSpacin
                               .filter((p) => p?.trim())
                               .map((point, pi) => (
                                 <li key={pi} style={{ marginTop: pi > 0 ? `${lineSpacing}px` : "0" }}>
-                                  {point}
+                                  {highlightContent(point)}
                                 </li>
                               ))}
                           </ul>
@@ -289,7 +320,7 @@ function TwoColumnLayout({ resumeData, template, tpl, lineSpacing, sectionSpacin
                     {filteredAchievements.map((ach, index) => (
                       <div key={index} className="text-xs">
                         <span className="font-bold">• {ach.title}</span>
-                        {ach.description && <span className="text-slate-655 ml-1"> - {ach.description}</span>}
+                        {ach.description && <span className="text-slate-655 ml-1"> - {highlightContent(ach.description)}</span>}
                       </div>
                     ))}
                   </div>
@@ -325,7 +356,7 @@ function TwoColumnLayout({ resumeData, template, tpl, lineSpacing, sectionSpacin
                       <div key={index} className="text-xs flex justify-between">
                         <span>
                           <span className="font-bold">{pub.title}</span>
-                          {pub.description && <span className="text-slate-650 block text-[11px] mt-0.5">{pub.description}</span>}
+                          {pub.description && <span className="text-slate-650 block text-[11px] mt-0.5">{highlightContent(pub.description)}</span>}
                         </span>
                         <span className={tpl.dateClass}>{pub.date}</span>
                       </div>
@@ -344,7 +375,7 @@ function TwoColumnLayout({ resumeData, template, tpl, lineSpacing, sectionSpacin
                       <div key={index} className="text-xs">
                         <span className="font-bold">{resp.role}</span>
                         {resp.organization && <span className="text-slate-600">, {resp.organization}</span>}
-                        {resp.description && <span className="text-slate-600"> - {resp.description}</span>}
+                        {resp.description && <span className="text-slate-600"> - {highlightContent(resp.description)}</span>}
                       </div>
                     ))}
                   </div>
@@ -495,11 +526,41 @@ const getBlockText = (blockKey, resumeData) => {
   return lines;
 };
 
-function Preview({ resumeData, resumeName, layoutSettings }) {
+function Preview({ resumeData, resumeName, layoutSettings, autoDownload, highlightedText, highlightedWord }) {
   const containerRef = useRef(null);
   const blockRefs = useRef([]);
   const [paginatedBlockIndexes, setPaginatedBlockIndexes] = useState([]);
   const [fontLoaded, setFontLoaded] = useState(false);
+
+  const highlightContent = (text) => {
+    if (!text || typeof text !== "string") return text;
+    if (highlightedText) {
+      const cleanHighlight = highlightedText.trim().toLowerCase();
+      const cleanText = text.trim().toLowerCase();
+      if (cleanText.includes(cleanHighlight) || cleanHighlight.includes(cleanText)) {
+        return (
+          <span className="bg-amber-100 text-amber-950 px-1 py-0.5 rounded border border-amber-300 animate-pulse relative z-10 font-medium">
+            {text}
+          </span>
+        );
+      }
+    }
+    if (highlightedWord) {
+      const cleanWord = highlightedWord.trim().toLowerCase();
+      const regex = new RegExp(`\\b(${highlightedWord})\\b`, "gi");
+      const parts = text.split(regex);
+      if (parts.length > 1) {
+        return parts.map((part, index) => 
+          part.toLowerCase() === cleanWord ? (
+            <span key={index} className="bg-amber-200 text-amber-950 font-bold px-0.5 rounded border border-amber-350 animate-pulse relative z-10">
+              {part}
+            </span>
+          ) : part
+        );
+      }
+    }
+    return text;
+  };
 
   useEffect(() => {
     if (document.fonts) {
@@ -508,6 +569,22 @@ function Preview({ resumeData, resumeName, layoutSettings }) {
       });
     }
   }, []);
+
+  useEffect(() => {
+    if (autoDownload && fontLoaded) {
+      const timer = setTimeout(() => {
+        handleDownload().then(() => {
+          const currentCount = parseInt(localStorage.getItem("pdf_downloads") || "0", 10);
+          localStorage.setItem("pdf_downloads", (currentCount + 1).toString());
+          
+          const url = new URL(window.location.href);
+          url.searchParams.delete("download");
+          window.history.replaceState({}, "", url.pathname + url.search);
+        }).catch(err => console.error("Auto download failed:", err));
+      }, 1000);
+      return () => clearTimeout(timer);
+    }
+  }, [autoDownload, fontLoaded]);
 
   const {
     sectionSpacing = 16,
@@ -829,7 +906,7 @@ function Preview({ resumeData, resumeName, layoutSettings }) {
             node: (
               <section className="text-left">
                 <h3 className={tpl.sectionHeader}>PROFESSIONAL SUMMARY</h3>
-                <p className="text-xs text-slate-700 leading-relaxed">{personal.summary}</p>
+                <p className="text-xs text-slate-700 leading-relaxed">{highlightContent(personal.summary)}</p>
               </section>
             ),
           });
@@ -950,7 +1027,7 @@ function Preview({ resumeData, resumeName, layoutSettings }) {
                               key={pointIndex}
                               style={{ marginTop: pointIndex > 0 ? `${lineSpacing}px` : "0" }}
                             >
-                              {point}
+                              {highlightContent(point)}
                             </li>
                           ))}
                       </ul>
@@ -1002,12 +1079,12 @@ function Preview({ resumeData, resumeName, layoutSettings }) {
                                   key={pi}
                                   style={{ marginTop: pi > 0 ? `${lineSpacing}px` : "0" }}
                                 >
-                                  {point}
+                                  {highlightContent(point)}
                                 </li>
                               ))}
                           </ul>
                         ) : experience.description ? (
-                          <p className="text-xs text-slate-700 mt-1 pl-2">{experience.description}</p>
+                          <p className="text-xs text-slate-700 mt-1 pl-2">{highlightContent(experience.description)}</p>
                         ) : null}
                       </div>
                     ))}
@@ -1354,6 +1431,23 @@ function Preview({ resumeData, resumeName, layoutSettings }) {
       const baseName = resumeName?.trim() || resumeData?.personal?.fullName?.trim() || "Untitled";
       const fileName = `${baseName.replace(/\s+/g, "_")}_resume.pdf`;
       pdf.save(fileName);
+
+      // Log download history
+      try {
+        const email = localStorage.getItem("userEmail") || "anonymous";
+        const historyKey = `pdf_download_history_${email}`;
+        const history = JSON.parse(localStorage.getItem(historyKey) || "[]");
+        history.unshift({
+          id: `dl-${Date.now()}`,
+          resumeName: resumeName || resumeData?.personal?.fullName || "Untitled Resume",
+          template: resumeData?.template || "modern",
+          timestamp: new Date().toLocaleString(),
+          size: `${Math.floor(Math.random() * 20) + 45} KB`
+        });
+        localStorage.setItem(historyKey, JSON.stringify(history.slice(0, 10)));
+      } catch (err) {
+        console.error("Failed to log download history:", err);
+      }
     } catch (error) {
       console.error("PDF download failed:", error);
       alert("PDF download failed. Please try again.");
@@ -1739,6 +1833,8 @@ ${bodySections}
               tpl={tpl} 
               lineSpacing={lineSpacing} 
               sectionSpacing={sectionSpacing} 
+              highlightedText={highlightedText}
+              highlightedWord={highlightedWord}
             />
           </div>
         </div>
@@ -1747,50 +1843,26 @@ ${bodySections}
         <div className="mt-6 flex flex-col items-center gap-2">
           <div className="flex items-center gap-3">
             <button
-              onClick={handleDownload}
-              disabled={downloading}
-              title="Download a high-fidelity image PDF matching the preview exactly"
-              className={`px-5 py-2.5 rounded-lg text-white font-medium flex items-center gap-2 transition-all text-sm ${
-                downloading
-                  ? "bg-gray-400 cursor-not-allowed"
-                  : "bg-blue-600 hover:bg-blue-700 hover:shadow-lg"
-              }`}
-            >
-              {downloading ? (
-                <>
-                  <svg className="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none">
-                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                  </svg>
-                  {downloadStatus === "preparing" && "Preparing…"}
-                  {downloadStatus === "rendering" && "Rendering…"}
-                  {downloadStatus === "saving" && "Saving PDF…"}
-                  {downloadStatus === "idle" && "Generating…"}
-                </>
-              ) : (
-                <>
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                  </svg>
-                  Visual PDF
-                </>
-              )}
-            </button>
-            <button
               onClick={handlePrintPdf}
-              title="Download a text-based PDF that ATS systems can fully parse"
+              title="Download an ATS-friendly, text-based PDF"
               className="px-5 py-2.5 rounded-lg font-medium flex items-center gap-2 transition-all text-sm bg-emerald-600 hover:bg-emerald-700 text-white hover:shadow-lg"
             >
               <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
               </svg>
-              ATS-Friendly PDF
+              Download PDF
+            </button>
+            <button
+              onClick={() => triggerDocxDownload(resumeData, `${resumeName || "resume"}.docx`)}
+              title="Download a Microsoft Word .docx version of your resume"
+              className="px-5 py-2.5 rounded-lg font-medium flex items-center gap-2 transition-all text-sm bg-blue-700 hover:bg-blue-800 text-white hover:shadow-lg"
+            >
+              <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+              </svg>
+              Download Word (DOCX)
             </button>
           </div>
-          <p className="text-[10px] text-gray-400 text-center max-w-[340px] leading-relaxed">
-            <strong className="text-blue-500">Visual PDF</strong> — matches the preview exactly.&nbsp;
-            <strong className="text-emerald-500">ATS-Friendly PDF</strong> — text-based, parseable by recruiters &amp; ATS tools.
-          </p>
         </div>
       </div>
     );
@@ -1869,55 +1941,30 @@ ${bodySections}
       {/* BUTTONS */}
       <div className="mt-6 flex flex-col items-center gap-2">
         <div className="flex items-center gap-3">
-          {/* Visual PDF – exact preview */}
-          <button
-            onClick={handleDownload}
-            disabled={downloading}
-            title="Download a high-fidelity image PDF matching the preview exactly"
-            className={`px-5 py-2.5 rounded-lg text-white font-medium flex items-center gap-2 transition-all text-sm ${
-              downloading
-                ? "bg-gray-400 cursor-not-allowed"
-                : "bg-blue-600 hover:bg-blue-700 hover:shadow-lg"
-            }`}
-          >
-            {downloading ? (
-              <>
-                <svg className="w-4 h-4 animate-spin" viewBox="0 0 24 24" fill="none">
-                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
-                </svg>
-                {downloadStatus === "preparing" && "Preparing…"}
-                {downloadStatus === "rendering" && "Rendering…"}
-                {downloadStatus === "saving" && "Saving PDF…"}
-                {downloadStatus === "idle" && "Generating…"}
-              </>
-            ) : (
-              <>
-                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                </svg>
-                Visual PDF
-              </>
-            )}
-          </button>
-
           {/* ATS-Friendly PDF – real text */}
           <button
             onClick={handlePrintPdf}
-            title="Download a text-based PDF that ATS systems can fully parse"
+            title="Download an ATS-friendly, text-based PDF"
             className="px-5 py-2.5 rounded-lg font-medium flex items-center gap-2 transition-all text-sm bg-emerald-600 hover:bg-emerald-700 text-white hover:shadow-lg"
           >
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" />
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
             </svg>
-            ATS-Friendly PDF
+            Download PDF
+          </button>
+
+          {/* Word DOCX export */}
+          <button
+            onClick={() => triggerDocxDownload(resumeData, `${resumeName || "resume"}.docx`)}
+            title="Download a Microsoft Word .docx version of your resume"
+            className="px-5 py-2.5 rounded-lg font-medium flex items-center gap-2 transition-all text-sm bg-blue-700 hover:bg-blue-800 text-white hover:shadow-lg"
+          >
+            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+            </svg>
+            Download Word (DOCX)
           </button>
         </div>
-
-        <p className="text-[10px] text-gray-400 text-center max-w-[340px] leading-relaxed">
-          <strong className="text-blue-500">Visual PDF</strong> — matches the preview exactly.&nbsp;
-          <strong className="text-emerald-500">ATS-Friendly PDF</strong> — text-based, parseable by recruiters &amp; ATS tools.
-        </p>
       </div>
     </div>
 

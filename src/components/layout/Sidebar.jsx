@@ -1,4 +1,5 @@
-import { NavLink } from "react-router-dom";
+import { NavLink, useLocation } from "react-router-dom";
+import { useState, useEffect } from "react";
 
 /* ── Inline SVG Icon helper ── */
 function Icon({ d, className = "w-5 h-5" }) {
@@ -20,7 +21,7 @@ const mainNav = [
     label: "My Resumes",
     path: "/resumes",
     icon: "M19.5 14.25v-2.625a3.375 3.375 0 0 0-3.375-3.375h-1.5A1.125 1.125 0 0 1 13.5 7.125v-1.5a3.375 3.375 0 0 0-3.375-3.375H8.25m0 12.75h7.5m-7.5 3H12M10.5 2.25H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.25a9 9 0 0 0-9-9Z",
-    badge: "3",
+    dynamicBadge: "resumeCount",
   },
   {
     label: "Templates",
@@ -77,22 +78,26 @@ const accountNav = [
 ];
 
 /* ── Nav Item Component ── */
-function SidebarItem({ item }) {
+function SidebarItem({ item, collapsed, dynamicBadge }) {
+  const badgeValue = item.badge || (item.dynamicBadge && dynamicBadge ? dynamicBadge : null);
+
   return (
     <NavLink
       to={item.path}
+      title={collapsed ? item.label : undefined}
       className={({ isActive }) =>
-        `flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-medium transition-all duration-200 group
+        `flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-all duration-200 group relative
         ${
           isActive
             ? "bg-accent/15 text-white border-l-[3px] border-accent ml-[-1px]"
             : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]"
-        }`
+        }
+        ${collapsed ? "justify-center" : ""}`
       }
     >
       <Icon d={item.icon} className="w-5 h-5 flex-shrink-0" />
-      <span className="flex-1">{item.label}</span>
-      {item.badge && (
+      {!collapsed && <span className="flex-1 truncate">{item.label}</span>}
+      {badgeValue && !collapsed && (
         <span
           className={`text-xs font-semibold px-2 py-0.5 rounded-full ${
             item.badge === "New"
@@ -100,7 +105,14 @@ function SidebarItem({ item }) {
               : "bg-accent/20 text-accent-light"
           }`}
         >
-          {item.badge}
+          {badgeValue}
+        </span>
+      )}
+      {/* Tooltip for collapsed mode */}
+      {collapsed && (
+        <span className="absolute left-full ml-3 px-2.5 py-1.5 bg-slate-800 text-white text-xs font-medium rounded-lg shadow-lg opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none whitespace-nowrap z-50 border border-white/10">
+          {item.label}
+          {badgeValue && <span className="ml-1.5 text-accent-light">({badgeValue})</span>}
         </span>
       )}
     </NavLink>
@@ -109,93 +121,202 @@ function SidebarItem({ item }) {
 
 /* ── Sidebar Component ── */
 function Sidebar() {
+  const location = useLocation();
+  const userEmail = localStorage.getItem("userEmail") || "anonymous";
+  const userName = localStorage.getItem("userName") || "Sri Aarush";
+
+  // Collapse state persisted in localStorage
+  const [collapsed, setCollapsed] = useState(() => {
+    return localStorage.getItem("sidebar_collapsed") === "true";
+  });
+
+  const toggleCollapse = () => {
+    setCollapsed(prev => {
+      localStorage.setItem("sidebar_collapsed", String(!prev));
+      return !prev;
+    });
+  };
+
+  // Dynamic resume count
+  const [resumeCount, setResumeCount] = useState(0);
+  useEffect(() => {
+    const resumesKey = `savedResumes_${userEmail}`;
+    const updateCount = () => {
+      try {
+        const resumes = JSON.parse(localStorage.getItem(resumesKey) || "[]");
+        setResumeCount(resumes.length);
+      } catch {
+        setResumeCount(0);
+      }
+    };
+    
+    // Initial fetch
+    updateCount();
+    
+    // Listen for custom event when resumes change
+    window.addEventListener("resumesChanged", updateCount);
+    return () => window.removeEventListener("resumesChanged", updateCount);
+  }, [userEmail, location.pathname]);
+
+  // Active resume context (when inside /builder/:id)
+  const [activeResume, setActiveResume] = useState(null);
+  useEffect(() => {
+    const match = location.pathname.match(/\/builder\/([^/]+)/);
+    if (match) {
+      const resumeId = match[1];
+      const resumesKey = `savedResumes_${userEmail}`;
+      try {
+        const resumes = JSON.parse(localStorage.getItem(resumesKey) || "[]");
+        const found = resumes.find(r => r.id === resumeId);
+        setActiveResume(found || null);
+      } catch {
+        setActiveResume(null);
+      }
+    } else {
+      setActiveResume(null);
+    }
+  }, [location.pathname, userEmail]);
+
+  const initials = userName
+    .split(" ")
+    .map(n => n[0])
+    .join("")
+    .slice(0, 2)
+    .toUpperCase() || "US";
+
+  const scoreColor =
+    activeResume?.atsScore >= 80 ? "bg-emerald-500" :
+    activeResume?.atsScore >= 60 ? "bg-amber-500" :
+    "bg-rose-500";
+
   return (
-    <aside className="w-[260px] h-screen bg-navy-950 border-r border-white/[0.06] flex flex-col fixed left-0 top-0 z-30">
-      {/* Logo */}
-      <div className="px-5 py-6 flex items-center gap-3">
-        <div className="relative w-8 h-8 flex items-center justify-center">
-          <div className="absolute inset-0 bg-gradient-to-tr from-cyan-400 to-violet-500 rounded-lg blur-sm opacity-40 animate-pulse"></div>
-          <svg className="relative w-7 h-7" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <defs>
-              <linearGradient id="q-glow-sidebar" x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor="#22d3ee" />
-                <stop offset="50%" stopColor="#a78bfa" />
-                <stop offset="100%" stopColor="#ec4899" />
-              </linearGradient>
-            </defs>
-            <circle cx="15" cy="15" r="9" stroke="url(#q-glow-sidebar)" strokeWidth="2.5" strokeLinecap="round" strokeDasharray="42 12" />
-            <path d="M12 10.5H17.5L19.5 12.5V19.5H12V10.5Z" fill="white" />
-            <path d="M14 13.5H17" stroke="#0f172a" strokeWidth="1" strokeLinecap="round" />
-            <path d="M14 16.5H17" stroke="#0f172a" strokeWidth="1" strokeLinecap="round" />
-            <path d="M21 21L27 27" stroke="url(#q-glow-sidebar)" strokeWidth="2.5" strokeLinecap="round" />
-            <path d="M24 27H27V24" stroke="url(#q-glow-sidebar)" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+    <aside
+      className={`${collapsed ? "w-[68px]" : "w-[260px]"} h-screen bg-navy-950 border-r border-white/[0.06] flex flex-col fixed left-0 top-0 z-30 transition-all duration-300`}
+    >
+      {/* Logo + Collapse Toggle */}
+      <div className={`px-3 py-5 flex items-center ${collapsed ? "justify-center" : "gap-3 justify-between"}`}>
+        <div className={`flex items-center gap-3 ${collapsed ? "" : "flex-1 min-w-0"}`}>
+          <div className="relative w-8 h-8 flex items-center justify-center flex-shrink-0">
+            <div className="absolute inset-0 bg-gradient-to-tr from-cyan-400 to-violet-500 rounded-lg blur-sm opacity-40 animate-pulse"></div>
+            <svg className="relative w-7 h-7" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="q-glow-sidebar" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stopColor="#22d3ee" />
+                  <stop offset="50%" stopColor="#a78bfa" />
+                  <stop offset="100%" stopColor="#ec4899" />
+                </linearGradient>
+              </defs>
+              <circle cx="15" cy="15" r="9" stroke="url(#q-glow-sidebar)" strokeWidth="2.5" strokeLinecap="round" strokeDasharray="42 12" />
+              <path d="M12 10.5H17.5L19.5 12.5V19.5H12V10.5Z" fill="white" />
+              <path d="M14 13.5H17" stroke="#0f172a" strokeWidth="1" strokeLinecap="round" />
+              <path d="M14 16.5H17" stroke="#0f172a" strokeWidth="1" strokeLinecap="round" />
+              <path d="M21 21L27 27" stroke="url(#q-glow-sidebar)" strokeWidth="2.5" strokeLinecap="round" />
+              <path d="M24 27H27V24" stroke="url(#q-glow-sidebar)" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </div>
+          {!collapsed && (
+            <div className="min-w-0">
+              <h1 className="text-base font-bold text-white tracking-tight">Resumiq</h1>
+              <p className="text-xs text-slate-500">Free plan</p>
+            </div>
+          )}
+        </div>
+        {/* Collapse button */}
+        <button
+          onClick={toggleCollapse}
+          className="p-1.5 rounded-lg text-slate-500 hover:text-slate-300 hover:bg-white/[0.06] transition-all flex-shrink-0"
+          title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+        >
+          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2"
+              d={collapsed
+                ? "M13 5l7 7-7 7M5 5l7 7-7 7"
+                : "M11 19l-7-7 7-7m8 14l-7-7 7-7"}
+            />
           </svg>
-        </div>
-        <div>
-          <h1 className="text-base font-bold text-white tracking-tight">Resumiq</h1>
-          <p className="text-xs text-slate-500">Free plan</p>
-        </div>
+        </button>
       </div>
 
+      {/* Active Resume Context Pill */}
+      {activeResume && !collapsed && (
+        <div className="mx-3 mb-3 px-3 py-2.5 bg-white/[0.04] border border-white/[0.08] rounded-xl">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">Editing</p>
+          <div className="flex items-center gap-2">
+            <div className={`w-2 h-2 rounded-full flex-shrink-0 ${scoreColor}`} />
+            <p className="text-xs font-semibold text-slate-200 truncate">{activeResume.name || "Untitled Resume"}</p>
+            {activeResume.atsScore !== undefined && (
+              <span className="ml-auto text-[10px] font-bold text-slate-400 flex-shrink-0">
+                {activeResume.atsScore}/100
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+      {activeResume && collapsed && (
+        <div className="mx-2 mb-3 flex justify-center">
+          <div className={`w-2.5 h-2.5 rounded-full ${scoreColor} ring-2 ring-offset-2 ring-offset-navy-950 ring-current/30`} title={`${activeResume.name} — ATS ${activeResume.atsScore}`} />
+        </div>
+      )}
+
       {/* Navigation */}
-      <nav className="flex-1 overflow-y-auto px-3 space-y-6 pb-4">
+      <nav className="flex-1 overflow-y-auto px-2 space-y-5 pb-4">
         {/* Main */}
-        <div className="space-y-1">
+        <div className="space-y-0.5">
+          {!collapsed && (
+            <p className="px-3 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-600">Main</p>
+          )}
           {mainNav.map((item) => (
-            <SidebarItem key={item.path} item={item} />
+            <SidebarItem
+              key={item.path}
+              item={item}
+              collapsed={collapsed}
+              dynamicBadge={item.dynamicBadge === "resumeCount" && resumeCount > 0 ? String(resumeCount) : null}
+            />
           ))}
         </div>
 
         {/* AI Features */}
-        <div>
-          <p className="px-4 mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-            AI Features
-          </p>
-          <div className="space-y-1">
-            {aiNav.map((item) => (
-              <SidebarItem key={item.path} item={item} />
-            ))}
-          </div>
+        <div className="space-y-0.5">
+          {!collapsed && (
+            <p className="px-3 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+              AI Features
+            </p>
+          )}
+          {aiNav.map((item) => (
+            <SidebarItem key={item.path} item={item} collapsed={collapsed} />
+          ))}
         </div>
 
         {/* Account */}
-        <div>
-          <p className="px-4 mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-            Account
-          </p>
-          <div className="space-y-1">
-            {accountNav.map((item) => (
-              <SidebarItem key={item.path} item={item} />
-            ))}
-          </div>
+        <div className="space-y-0.5">
+          {!collapsed && (
+            <p className="px-3 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+              Account
+            </p>
+          )}
+          {accountNav.map((item) => (
+            <SidebarItem key={item.path} item={item} collapsed={collapsed} />
+          ))}
         </div>
       </nav>
 
       {/* User & Sign Out */}
-      {(() => {
-        const userName = localStorage.getItem("userName") || "Sri Aarush";
-        const userEmail = localStorage.getItem("userEmail") || "";
-        const initials = userName
-          .split(" ")
-          .map(n => n[0])
-          .join("")
-          .slice(0, 2)
-          .toUpperCase() || "US";
-
-        return (
-          <div className="px-4 py-4 border-t border-white/[0.06] flex items-center justify-between gap-3">
+      <div className={`px-3 py-4 border-t border-white/[0.06] flex items-center ${collapsed ? "justify-center" : "gap-3 justify-between"}`}>
+        {!collapsed ? (
+          <>
             <div className="flex items-center gap-3 min-w-0">
               <div className="w-8 h-8 rounded-full bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center text-white text-xs font-bold flex-shrink-0">
                 {initials}
               </div>
               <div className="flex-1 min-w-0">
                 <p className="text-sm font-medium text-slate-200 truncate">{userName}</p>
-                <p className="text-xs text-slate-500 truncate">{userEmail || "Free plan"}</p>
+                <p className="text-xs text-slate-500 truncate">
+                  {localStorage.getItem("userEmail") || "Free plan"}
+                </p>
               </div>
             </div>
             <button
               onClick={() => {
-                // Sign out of Firebase if logged in, and navigate back to login screen
                 import("../../firebase").then(({ auth }) => {
                   import("firebase/auth").then(({ signOut }) => {
                     signOut(auth).catch(() => {});
@@ -210,9 +331,18 @@ function Sidebar() {
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
               </svg>
             </button>
+          </>
+        ) : (
+          <div className="relative group">
+            <div className="w-8 h-8 rounded-full bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center text-white text-xs font-bold cursor-pointer">
+              {initials}
+            </div>
+            <span className="absolute left-full ml-3 px-2.5 py-1.5 bg-slate-800 text-white text-xs font-medium rounded-lg shadow-lg opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none whitespace-nowrap z-50 border border-white/10">
+              {userName}
+            </span>
           </div>
-        );
-      })()}
+        )}
+      </div>
     </aside>
   );
 }

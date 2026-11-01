@@ -3,7 +3,45 @@ import { useState } from "react";
 function Skills({ resumeData, setResumeData }) {
   const [skillInput, setSkillInput] = useState("");
   const [loading, setLoading] = useState(false);
+  const [suggesting, setSuggesting] = useState(false);
   const [error, setError] = useState("");
+
+  const handleSuggestSkills = async () => {
+    setSuggesting(true);
+    setError("");
+    try {
+      const response = await fetch("/api/ai/suggest-skills", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          experiences: resumeData.experiences || [],
+          projects: resumeData.projects || [],
+          currentSkills: resumeData.skills || []
+        }),
+      });
+      if (response.ok) {
+        const data = await response.json();
+        const newSuggested = data.suggestions || [];
+        if (newSuggested.length === 0) {
+          setError("All relevant skills for your background are already added!");
+        } else {
+          setResumeData(prev => ({
+            ...prev,
+            suggestedSkills: newSuggested
+          }));
+        }
+      } else {
+        setError("Failed to suggest skills. Please check if the backend is running.");
+      }
+    } catch (err) {
+      console.error(err);
+      setError("Server connection failed. Make sure backend is running on port 5000.");
+    } finally {
+      setSuggesting(false);
+    }
+  };
 
   const skillSuggestions = [
     "React",
@@ -197,26 +235,49 @@ function Skills({ resumeData, setResumeData }) {
       {/* AI Skills Grouping Actions */}
       <div className="border-t border-gray-200 pt-4 mt-6 text-left">
         <div className="flex flex-wrap items-center justify-between gap-4">
-          <button
-            onClick={handleAutoGroup}
-            disabled={loading || resumeData.skills.length === 0}
-            className={`px-5 py-2.5 rounded-lg text-white font-medium text-sm flex items-center gap-2 transition-all shadow ${
-              loading || resumeData.skills.length === 0
-                ? "bg-gray-400 cursor-not-allowed shadow-none"
-                : "bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 hover:shadow-md active:scale-95"
-            }`}
-          >
-            {loading ? (
-              <>
-                <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
-                Grouping...
-              </>
-            ) : (
-              <>
-                <span>✨</span> Auto Group Skills with AI
-              </>
-            )}
-          </button>
+          <div className="flex gap-3 flex-wrap">
+            <button
+              onClick={handleAutoGroup}
+              disabled={loading || resumeData.skills.length === 0}
+              className={`px-5 py-2.5 rounded-lg text-white font-medium text-sm flex items-center gap-2 transition-all shadow ${
+                loading || resumeData.skills.length === 0
+                  ? "bg-gray-400 cursor-not-allowed shadow-none"
+                  : "bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 hover:shadow-md active:scale-95"
+              }`}
+            >
+              {loading ? (
+                <>
+                  <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                  Grouping...
+                </>
+              ) : (
+                <>
+                  <span>✨</span> Auto Group Skills with AI
+                </>
+              )}
+            </button>
+
+            <button
+              onClick={handleSuggestSkills}
+              disabled={suggesting}
+              className={`px-5 py-2.5 rounded-lg text-white font-medium text-sm flex items-center gap-2 transition-all shadow ${
+                suggesting
+                  ? "bg-gray-400 cursor-not-allowed shadow-none"
+                  : "bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-700 hover:to-blue-700 hover:shadow-md active:scale-95"
+              }`}
+            >
+              {suggesting ? (
+                <>
+                  <span className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                  Suggesting...
+                </>
+              ) : (
+                <>
+                  <span>💡</span> Suggest Skills with AI
+                </>
+              )}
+            </button>
+          </div>
 
           {resumeData.groupedSkills && resumeData.groupedSkills.length > 0 && (
             <label className="inline-flex items-center cursor-pointer select-none">

@@ -8,6 +8,7 @@ import {
   createUserWithEmailAndPassword,
   signOut
 } from "firebase/auth";
+import { getFirestore } from "firebase/firestore";
 
 // Check if Firebase env variables exist
 const firebaseConfig = {
@@ -27,6 +28,7 @@ const hasKeys = !!(
 
 let app;
 let auth;
+let db;
 let googleProvider;
 let githubProvider;
 let isFirebaseMock = true;
@@ -35,6 +37,7 @@ if (hasKeys) {
   try {
     app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApps()[0];
     auth = getAuth(app);
+    db = getFirestore(app);
     googleProvider = new GoogleAuthProvider();
     githubProvider = new GithubAuthProvider();
     isFirebaseMock = false;
@@ -45,6 +48,7 @@ if (hasKeys) {
 
 export { 
   auth, 
+  db,
   googleProvider, 
   githubProvider, 
   signInWithPopup, 
@@ -53,3 +57,4 @@ export {
   signOut,
   isFirebaseMock 
 };
+

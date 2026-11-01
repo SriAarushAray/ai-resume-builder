@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 /* ─── Sample resume data for preview ─── */
-const SAMPLE = {
+let SAMPLE = {
   name: "Alexandra Carter",
   title: "Senior Software Engineer",
   photo: "/avatar.png",
@@ -64,6 +64,48 @@ const SAMPLE = {
       bullets: ["Built an open-source observability toolkit with 2.3K GitHub stars", "Implemented custom metric exporters reducing monitoring setup time by 60%"]
     }
   ]
+};
+
+const ORIGINAL_SAMPLE = { ...SAMPLE };
+
+// Map function
+const mapResumeToSample = (resume) => {
+  const data = resume?.data || {};
+  return {
+    name: data.personal?.fullName || "Alexandra Carter",
+    title: data.personal?.title || (data.experiences?.[0]?.role) || "Senior Software Engineer",
+    photo: data.personal?.photo || "/avatar.png",
+    email: data.personal?.email || "alex.carter@email.com",
+    phone: data.personal?.phone || "+1 (415) 892-3041",
+    location: data.personal?.location || "San Francisco, CA",
+    linkedin: data.personal?.linkedin || "linkedin.com/in/alexcarter",
+    github: data.personal?.github || "github.com/alexcarter",
+    summary: data.personal?.summary || "Results-driven software engineer...",
+    skills: (data.skills && data.skills.length > 0) ? data.skills : ["React", "TypeScript"],
+    skillLevels: data.skillLevels || {},
+    experience: (data.experiences && data.experiences.length > 0)
+      ? data.experiences.map(exp => ({
+          role: exp.role || "Software Engineer",
+          company: exp.company || "Company",
+          location: exp.location || "Location",
+          duration: exp.year || "Duration",
+          bullets: exp.points || [exp.summary].filter(Boolean) || []
+        }))
+      : ORIGINAL_SAMPLE.experience,
+    education: {
+      college: data.education?.college || "University of California, Berkeley",
+      degree: data.education?.degree || "B.S. Computer Science",
+      year: data.education?.year || "2015 – 2019",
+      gpa: data.education?.gpa || "3.87"
+    },
+    projects: (data.projects && data.projects.length > 0)
+      ? data.projects.map(p => ({
+          name: p.title || "Project Name",
+          tech: p.technologies || "Tech",
+          bullets: p.points || [p.description].filter(Boolean) || []
+        }))
+      : ORIGINAL_SAMPLE.projects
+  };
 };
 
 /* ─── Full Resume Renders per template ─── */
@@ -941,7 +983,79 @@ export function TemplatePickerModal({ onClose, onSelect }) {
 function TemplatesPage() {
   const navigate = useNavigate();
   const [hovered, setHovered] = useState(null);
+  const [useMyData, setUseMyData] = useState(false);
+  const [accentColors, setAccentColors] = useState({
+    minimalist: "#475569",
+    modern: "#2563eb",
+    executive: "#b45309",
+    creative: "#7c3aed",
+    "photo-header": "#0d9488",
+    "photo-sidebar": "#0f766e",
+    "skills-table": "#047857",
+    "two-column": "#4f46e5",
+    timeline: "#e11d48",
+  });
+
+  const userEmail = localStorage.getItem("userEmail") || "anonymous";
+  const resumesKey = `savedResumes_${userEmail}`;
+
+  const [resumes] = useState(() => {
+    try {
+      const keys = Object.keys(localStorage);
+      const resumeMap = {};
+      keys.forEach((k) => {
+        if (k === "savedResumes" || k.startsWith("savedResumes_")) {
+          const list = JSON.parse(localStorage.getItem(k) || "[]");
+          if (Array.isArray(list)) {
+            list.forEach((r) => {
+              if (r && r.id) {
+                const existing = resumeMap[r.id];
+                if (!existing || (r.lastEdited || 0) > (existing.lastEdited || 0)) {
+                  resumeMap[r.id] = r;
+                }
+              }
+            });
+          }
+        }
+      });
+      return Object.values(resumeMap).sort((a, b) => (b.lastEdited || 0) - (a.lastEdited || 0));
+    } catch {
+      return [];
+    }
+  });
+
+  const myActiveResume = resumes[0] || null;
+  const targetJobTitle = myActiveResume?.data?.personal?.title || "";
+
+  // Recommend best-fit template based on job title
+  const recommendedTemplateId = (() => {
+    const title = targetJobTitle.toLowerCase();
+    if (title.includes("executive") || title.includes("lead") || title.includes("manager") || title.includes("director")) {
+      return "executive";
+    }
+    if (title.includes("developer") || title.includes("engineer") || title.includes("scientist") || title.includes("architect")) {
+      return "modern";
+    }
+    if (title.includes("design") || title.includes("creative") || title.includes("artist")) {
+      return "creative";
+    }
+    return "minimalist";
+  })();
+
   const activeTpl = TEMPLATES.find(t => t.id === hovered);
+
+  // Apply properties mutation to SAMPLE and TEMPLATES border
+  if (useMyData && myActiveResume) {
+    Object.assign(SAMPLE, mapResumeToSample(myActiveResume));
+  } else {
+    Object.assign(SAMPLE, ORIGINAL_SAMPLE);
+  }
+
+  TEMPLATES.forEach((tpl) => {
+    if (accentColors[tpl.id]) {
+      tpl.accentBorder = accentColors[tpl.id];
+    }
+  });
 
   const handleUseTemplate = (tplId) => {
     navigate(`/builder/new?template=${tplId}`);
@@ -1009,6 +1123,11 @@ function TemplatesPage() {
                       <span className={`text-[8px] font-extrabold px-2 py-0.5 rounded-full bg-gradient-to-r ${tpl.badgeColor} text-white`}>
                         {tpl.badge}
                       </span>
+                      {tpl.id === recommendedTemplateId && (
+                        <span className="text-[8px] font-extrabold px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/25">
+                          Recommended
+                        </span>
+                      )}
                     </div>
                     <p className="text-[11px] text-slate-400 leading-relaxed mb-3 line-clamp-2 h-8">{tpl.desc}</p>
                     <div className="flex items-center justify-between">
@@ -1035,24 +1154,78 @@ function TemplatesPage() {
             {/* Browser chrome mock */}
             <div className="bg-[#0d1829] border border-white/[0.08] rounded-2xl overflow-hidden flex flex-col h-full shadow-2xl">
               {/* Titlebar */}
-              <div className="flex items-center gap-3 px-4 py-3 bg-[#0a1120] border-b border-white/[0.06] shrink-0">
-                <div className="flex gap-1.5">
-                  <div className="w-3 h-3 rounded-full bg-red-500/70"></div>
-                  <div className="w-3 h-3 rounded-full bg-yellow-500/70"></div>
-                  <div className="w-3 h-3 rounded-full bg-green-500/70"></div>
-                </div>
-                <div className="flex-1 h-6 bg-white/[0.05] rounded-md flex items-center justify-center">
-                  <span className="text-[10px] text-slate-500">
-                    {activeTpl ? `${activeTpl.name} — Preview` : "Hover a template to preview"}
+              <div className="flex items-center justify-between px-4 py-3 bg-[#0a1120] border-b border-white/[0.06] shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="flex gap-1.5">
+                    <div className="w-3 h-3 rounded-full bg-red-500/70"></div>
+                    <div className="w-3 h-3 rounded-full bg-yellow-500/70"></div>
+                    <div className="w-3 h-3 rounded-full bg-green-500/70"></div>
+                  </div>
+                  <span className="text-[10px] text-slate-400 font-semibold">
+                    {activeTpl ? `${activeTpl.name} Preview` : "Live Preview"}
                   </span>
                 </div>
+
+                {/* Accent Color and My Data controls */}
+                {activeTpl && (
+                  <div className="flex items-center gap-4">
+                    {/* Accent Color picker */}
+                    <div className="flex items-center gap-1.5 bg-white/[0.03] border border-white/[0.06] px-2 py-1 rounded-xl">
+                      <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider">Accent:</span>
+                      {[
+                        { hex: "#2563eb", name: "blue" },
+                        { hex: "#7c3aed", name: "purple" },
+                        { hex: "#0d9488", name: "teal" },
+                        { hex: "#d97706", name: "amber" },
+                        { hex: "#e11d48", name: "rose" }
+                      ].map((color) => (
+                        <button
+                          key={color.hex}
+                          onClick={() => {
+                            setAccentColors(prev => ({ ...prev, [activeTpl.id]: color.hex }));
+                          }}
+                          className={`w-3.5 h-3.5 rounded-full border transition-all ${
+                            accentColors[activeTpl.id] === color.hex
+                              ? "border-white scale-110 ring-1 ring-white/30"
+                              : "border-transparent hover:scale-105"
+                          }`}
+                          style={{ backgroundColor: color.hex }}
+                          title={`Select ${color.name} accent`}
+                        />
+                      ))}
+                    </div>
+
+                    {/* Toggle Data */}
+                    <div className="flex items-center gap-1.5 bg-white/[0.03] border border-white/[0.06] px-2.5 py-1 rounded-xl">
+                      <span className="text-[9px] text-slate-400 font-semibold">My Data</span>
+                      <button
+                        onClick={() => {
+                          if (resumes.length === 0) {
+                            alert("No resumes found. Build a resume first to preview your own data.");
+                            return;
+                          }
+                          setUseMyData(!useMyData);
+                        }}
+                        className={`w-7 h-4 rounded-full relative transition-colors ${
+                          useMyData ? "bg-accent" : "bg-slate-700"
+                        }`}
+                      >
+                        <div
+                          className={`w-2.5 h-2.5 rounded-full bg-white absolute top-0.5 transition-all ${
+                            useMyData ? "right-0.5" : "left-0.5"
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Preview content */}
               <div className="flex-1 overflow-hidden bg-slate-200 flex items-start justify-center p-6 pt-5">
                 {activeTpl ? (
                   <div
-                    key={activeTpl.id}
+                    key={`${activeTpl.id}-${useMyData}`}
                     className="w-full max-w-[360px] bg-white rounded-lg overflow-hidden shadow-xl"
                     style={{
                       animation: "fadeInPreview 0.2s ease-out",
@@ -1099,7 +1272,9 @@ function TemplatesPage() {
             </div>
 
             {/* Sample data notice */}
-            <p className="text-[10px] text-slate-600 text-center mt-2">Previews show sample data — your resume will use your own information</p>
+            <p className="text-[10px] text-slate-600 text-center mt-2">
+              {useMyData ? "Previewing with your own active data" : "Previews show sample data — your resume will use your own information"}
+            </p>
           </div>
         </div>
       </div>

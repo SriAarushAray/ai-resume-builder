@@ -1,0 +1,8 @@
+flask
+flask-cors
+spacy
+requests
+python-dotenv
+thefuzz
+skillNer
+google-generativeai

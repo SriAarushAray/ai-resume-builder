@@ -33,3 +33,16 @@ yarn-error.log*
 *.njsproj
 *.sln
 *.sw?
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.env
+python_server/myenv/
+python_server/.env
+python_server/__pycache__/
+venv/
+.venv/
+env/
+myenv/

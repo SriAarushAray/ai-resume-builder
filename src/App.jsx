@@ -11,6 +11,12 @@ import GitHubAuth from "./pages/auth/GitHubAuth";
 import TemplatesPage from "./pages/TemplatesPage";
 import CoverLetterPage from "./pages/CoverLetterPage";
 import AtsCheckerPage from "./pages/AtsCheckerPage";
+import ResumesPage from "./pages/ResumesPage";
+import AnalyticsPage from "./pages/AnalyticsPage";
+import AiAssistantPage from "./pages/AiAssistantPage";
+import SkillInsightsPage from "./pages/SkillInsightsPage";
+import SettingsPage from "./pages/SettingsPage";
+import HelpPage from "./pages/HelpPage";
 
 function App() {
   return (
@@ -26,10 +32,16 @@ function App() {
         {/* App pages with sidebar */}
         <Route element={<Layout />}>
           <Route path="/dashboard" element={<Dashboard />} />
+          <Route path="/resumes" element={<ResumesPage />} />
           <Route path="/templates" element={<TemplatesPage />} />
+          <Route path="/analytics" element={<AnalyticsPage />} />
+          <Route path="/ai-assistant" element={<AiAssistantPage />} />
           <Route path="/job-match" element={<JobMatch />} />
           <Route path="/cover-letter" element={<CoverLetterPage />} />
           <Route path="/ats-checker" element={<AtsCheckerPage />} />
+          <Route path="/skill-insights" element={<SkillInsightsPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="/help" element={<HelpPage />} />
           <Route path="/builder/new" element={<ResumeBuilder />} />
           <Route path="/builder/:id" element={<ResumeBuilder />} />
         </Route>
