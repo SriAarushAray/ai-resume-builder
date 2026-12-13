@@ -2,6 +2,9 @@
 import sys
 import os
 import re
+import json
+import math
+from collections import Counter
 
 # Force UTF-8 output so Windows console doesn't crash on any Unicode in print()
 if sys.stdout.encoding != 'utf-8':
@@ -13,16 +16,29 @@ if sys.stdout.encoding != 'utf-8':
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 import requests
-import spacy
-from spacy.matcher import PhraseMatcher
 from dotenv import load_dotenv
 from thefuzz import fuzz
 
-# Load SkillNER packages
-from skillNer.general_params import SKILL_DB
-from skillNer.skill_extractor_class import SkillExtractor
+# Optional spaCy + SkillNER (gracefully falls back to regex + Gemini if unavailable)
+try:
+    import spacy
+    from spacy.matcher import PhraseMatcher
+    from skillNer.general_params import SKILL_DB
+    from skillNer.skill_extractor_class import SkillExtractor
+    _HAS_SPACY = True
+except Exception as _spacy_import_err:
+    print(f"Flask: spaCy/SkillNER unavailable ({_spacy_import_err}) - using regex + Gemini hybrid extractor.")
+    spacy = None
+    PhraseMatcher = None
+    SKILL_DB = {}
+    SkillExtractor = None
+    _HAS_SPACY = False
 
-import google.generativeai as genai
+try:
+    import google.generativeai as genai
+except Exception as _genai_err:
+    print(f"Flask: google.generativeai unavailable ({_genai_err})")
+    genai = None
 
 # -- Load environment variables from ROOT .env (not python_server/.env) -------
 _ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,7 +47,7 @@ load_dotenv(dotenv_path=_ENV_PATH)
 
 # Configure Gemini AI
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-if GEMINI_API_KEY:
+if GEMINI_API_KEY and genai:
     genai.configure(api_key=GEMINI_API_KEY)
 else:
     print("WARNING: GEMINI_API_KEY not found in root .env file")
@@ -39,22 +55,23 @@ else:
 app = Flask(__name__)
 CORS(app)
 
-# -- Load spaCy model ---------------------------------------------------------
-try:
-    nlp = spacy.load("en_core_web_sm")
-    print("Flask: spaCy en_core_web_sm loaded successfully.")
-except Exception as e:
-    print(f"Flask: spaCy model load failed: {e}. Attempting download...")
-    os.system("python -m spacy download en_core_web_sm")
-    nlp = spacy.load("en_core_web_sm")
+# -- Load spaCy model & SkillExtractor ----------------------------------------
+nlp = None
+skill_extractor = None
+if _HAS_SPACY:
+    try:
+        nlp = spacy.load("en_core_web_sm")
+        print("Flask: spaCy en_core_web_sm loaded successfully.")
+    except Exception as e:
+        print(f"Flask: spaCy model load failed: {e}")
 
-# -- Initialize SkillExtractor ------------------------------------------------
-try:
-    skill_extractor = SkillExtractor(nlp, SKILL_DB, PhraseMatcher)
-    print("Flask: SkillExtractor initialized successfully.")
-except Exception as e:
-    print(f"Flask: SkillExtractor initialization failed: {e}")
-    skill_extractor = None
+    if nlp is not None:
+        try:
+            skill_extractor = SkillExtractor(nlp, SKILL_DB, PhraseMatcher)
+            print("Flask: SkillExtractor initialized successfully.")
+        except Exception as e:
+            print(f"Flask: SkillExtractor initialization failed: {e}")
+            skill_extractor = None
 
 
 # =============================================================================
@@ -445,52 +462,82 @@ SKILL_MULTI_MAP = {
     "numpy":                    ["machine learning", "python"],
 }
 
-FUZZY_THRESHOLD = 82  # 0-100, higher = stricter
+FUZZY_THRESHOLD = 86  # 0-100, stricter to avoid false positives like java vs javascript
+
+# Preserve special symbols for languages like C++, C#, F# before stripping punctuation
+_SPECIAL_TOKENS = {
+    "c++": "cpp",
+    "c#": "csharp",
+    "f#": "fsharp",
+    ".net": "dotnet",
+    "asp.net": "asp dotnet",
+}
+
+
+def _clean_token(skill: str) -> str:
+    """Lowercase, protect C++/C#/.NET, strip punctuation to spaces."""
+    s = str(skill or "").lower().strip()
+    for raw, safe in _SPECIAL_TOKENS.items():
+        if s == raw:
+            return safe
+        s = re.sub(rf"(?<!\w){re.escape(raw)}(?!\w)", safe, s)
+    s = re.sub(r"[.\-_/()]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+# Pre-normalize BOTH keys and values of SKILL_ALIASES so punctuation never breaks lookups
+NORMALIZED_SKILL_ALIASES = {
+    _clean_token(k): _clean_token(v) for k, v in SKILL_ALIASES.items()
+}
 
 
 def normalise_skill(skill: str) -> str:
-    """Lowercase, strip punctuation, resolve known aliases."""
-    s = skill.lower().strip()
-    # Remove special chars and normalize spacing
-    s = re.sub(r"[.\-_/]", " ", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return SKILL_ALIASES.get(s, s)
+    """Lowercase, normalize punctuation consistently, and resolve known aliases."""
+    cleaned = _clean_token(skill)
+    return NORMALIZED_SKILL_ALIASES.get(cleaned, cleaned)
+
+
+# Pre-normalize SKILL_MULTI_MAP keys and implied lists for fast, accurate reverse lookup
+NORMALIZED_MULTI_MAP = {
+    normalise_skill(k): [normalise_skill(s) for s in v]
+    for k, v in SKILL_MULTI_MAP.items()
+}
 
 
 def skill_in_resume(benchmark_skill: str, resume_skills: list) -> bool:
     """
-    Four-layer skill matching:
-    1. Exact normalised match
-    2. Substring containment
-    3. SKILL_MULTI_MAP reverse lookup (e.g. 'lstm' implies 'deep learning' + 'nlp')
-    4. Fuzzy ratio fallback
+    Accurate 4-layer skill matching with zero substring false positives
+    (e.g. 'r' will NOT match 'react', 'java' will NOT match 'javascript', 'go' will NOT match 'mongodb'):
+    1. Exact normalized match
+    2. Word-boundary token containment (only for terms >= 3 chars)
+    3. SKILL_MULTI_MAP implied skill lookup
+    4. Strict fuzzy ratio fallback (only for terms >= 5 chars)
     """
     b_norm = normalise_skill(benchmark_skill)
+    if not b_norm:
+        return False
 
     for resume_skill in resume_skills:
         r_norm = normalise_skill(str(resume_skill))
-        r_raw  = str(resume_skill).lower().strip()
+        if not r_norm:
+            continue
 
-        # Layer 1 - exact match after normalisation
+        # Layer 1 - exact match after consistent normalization
         if b_norm == r_norm:
             return True
 
-        # Layer 2 - substring containment
-        if b_norm in r_norm or r_norm in b_norm:
+        # Layer 2 - word-boundary containment (prevents 'r' in 'react', 'java' in 'javascript', 'go' in 'mongodb')
+        shorter, longer = (b_norm, r_norm) if len(b_norm) <= len(r_norm) else (r_norm, b_norm)
+        if len(shorter) >= 3 and re.search(rf"(?<!\w){re.escape(shorter)}(?!\w)", longer):
             return True
 
         # Layer 3 - SKILL_MULTI_MAP: check if this resume skill implies the benchmark skill
-        # e.g. resume has 'lstm' -> implies ['deep learning', 'natural language processing']
-        for multi_key, implied_skills in SKILL_MULTI_MAP.items():
-            multi_norm = normalise_skill(multi_key)
-            # Does the resume skill match a multi-map key?
-            if r_norm == multi_norm or multi_norm in r_norm or r_raw == multi_key:
-                # Does the benchmark skill appear in the implied list?
-                if b_norm in [normalise_skill(s) for s in implied_skills]:
-                    return True
+        if r_norm in NORMALIZED_MULTI_MAP and b_norm in NORMALIZED_MULTI_MAP[r_norm]:
+            return True
 
-        # Layer 4 - fuzzy ratio fallback (handles typos and minor variations)
-        if len(b_norm) > 3 and len(r_norm) > 3:
+        # Layer 4 - strict fuzzy fallback (only for longer terms to avoid short-word collisions)
+        if len(b_norm) >= 5 and len(r_norm) >= 5:
             if fuzz.ratio(b_norm, r_norm) >= FUZZY_THRESHOLD:
                 return True
 
@@ -735,7 +782,268 @@ def get_emsi_profile(resolved_role: str) -> dict:
 
 
 # =============================================================================
-# FLASK ENDPOINT - /api/ats/parse-score
+# HYBRID ATS HELPERS — JD EXTRACTION, EMBEDDINGS, DOMAIN KEYWORDS
+# =============================================================================
+ROLE_DOMAIN_KEYWORDS = {
+    "machine learning engineer": [
+        "deep learning", "neural", "machine learning", "ai", "model", "training",
+        "bert", "gpt", "transformer", "cnn", "rnn", "lstm", "reinforcement",
+        "nlp", "computer vision", "generative", "diffusion", "classification",
+        "regression", "optimization", "pytorch", "tensorflow", "mlops", "llm", "rag"
+    ],
+    "data scientists": [
+        "data", "statistical", "analysis", "model", "prediction", "machine learning",
+        "regression", "classification", "clustering", "deep learning", "sql",
+        "pandas", "numpy", "experiment", "a/b testing", "visualization", "analytics"
+    ],
+    "web developers (frontend engineer)": [
+        "web", "frontend", "react", "javascript", "typescript", "ui", "ux",
+        "performance", "accessibility", "css", "html", "responsive", "component",
+        "next.js", "tailwind", "state management", "rendering", "lighthouse"
+    ],
+    "software quality assurance analysts (backend engineer)": [
+        "backend", "api", "rest", "graphql", "database", "sql", "postgresql",
+        "mongodb", "redis", "microservice", "node.js", "python", "express",
+        "fastapi", "django", "authentication", "scalability", "latency", "caching", "queue"
+    ],
+    "software developers": [
+        "software", "algorithm", "system", "architecture", "performance",
+        "distributed", "scalable", "microservice", "database", "full stack",
+        "api", "testing", "ci/cd", "git", "agile", "backend", "frontend"
+    ],
+    "computer network architects (devops / cloud)": [
+        "cloud", "network", "distributed", "infrastructure", "kubernetes",
+        "docker", "container", "deployment", "reliability", "scalability",
+        "terraform", "ci/cd", "aws", "azure", "gcp", "monitoring", "linux", "terraform"
+    ],
+    "it project managers (product manager)": [
+        "product", "roadmap", "stakeholder", "agile", "scrum", "sprint",
+        "kpi", "metrics", "conversion", "retention", "a/b testing", "user research",
+        "launch", "prioritization", "backlog", "cross-functional", "strategy", "jira"
+    ],
+    "graphic designers (ui/ux designer)": [
+        "design", "figma", "wireframe", "prototype", "usability", "user research",
+        "ui", "ux", "interaction", "accessibility", "design system", "typography",
+        "visual", "user flow", "persona", "journey"
+    ],
+    "computer systems analysts": [
+        "systems", "requirements", "business analysis", "architecture", "sql",
+        "workflow", "stakeholder", "documentation", "data analysis", "process",
+        "integration", "erp", "reporting", "solution"
+    ],
+}
+
+_STOPWORDS_TFIDF = {
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "will",
+    "have", "has", "had", "our", "your", "you", "their", "they", "them", "about", "into",
+    "over", "under", "more", "most", "such", "also", "been", "being", "can", "could",
+    "should", "would", "may", "might", "must", "including", "using", "used", "work",
+    "working", "experience", "strong", "ability", "skills", "team", "role", "job",
+    "position", "company", "looking", "seeking", "ideal", "candidate", "responsibilities",
+    "requirements", "qualifications", "preferred", "required", "years", "plus"
+}
+
+
+def extract_jd_requirements(job_description: str, target_job_title: str = "") -> dict:
+    """
+    Extract structured required_skills, preferred_skills, soft_skills, and job_title
+    from a Job Description.
+    1. Primary: Gemini 2.5 Flash JSON extraction (works across ALL industries, not just web dev).
+    2. Fallback: Deterministic NLP + SkillNER + section-header split (Required vs Preferred).
+    """
+    jd_clean = (job_description or "").strip()
+    if len(jd_clean.split()) < 20:
+        return None
+
+    # 1. Try Gemini structured extraction (used ONLY for extraction, never for guessing a score)
+    if GEMINI_API_KEY and genai:
+        try:
+            extraction_prompt = f"""Extract structured hiring requirements from this Job Description.
+Target title hint: "{target_job_title or 'Not specified'}"
+
+Job Description:
+\"\"\"
+{jd_clean[:6000]}
+\"\"\"
+
+Return ONLY a valid raw JSON object with this exact schema (no markdown fences, no commentary):
+{{
+  "job_title": "string (concise role title from the JD)",
+  "required_skills": ["list of 5-15 concrete hard skills, technologies, tools, or domain competencies explicitly required"],
+  "preferred_skills": ["list of 0-8 nice-to-have / bonus / preferred technical skills"],
+  "soft_skills": ["list of 0-5 key soft skills or methodologies e.g. Agile, Cross-functional Collaboration"]
+}}
+Keep each skill concise (1-3 words, e.g. "Python", "PyTorch", "REST APIs", "Docker", "SQL"). Do not duplicate skills across lists."""
+
+            model = genai.GenerativeModel(
+                model_name="gemini-2.5-flash",
+                generation_config={"response_mime_type": "application/json", "temperature": 0.0}
+            )
+            resp = model.generate_content(extraction_prompt)
+            raw_text = (resp.text or "").strip()
+            # Strip accidental markdown fences if present
+            raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE).strip()
+            parsed = json.loads(raw_text)
+
+            req_skills = [str(s).strip() for s in (parsed.get("required_skills") or []) if str(s).strip()]
+            pref_skills = [str(s).strip() for s in (parsed.get("preferred_skills") or []) if str(s).strip()]
+            soft_skills = [str(s).strip() for s in (parsed.get("soft_skills") or []) if str(s).strip()]
+
+            if len(req_skills) + len(pref_skills) >= 3:
+                print(f"Flask JD Extract (Gemini): {len(req_skills)} required, {len(pref_skills)} preferred, {len(soft_skills)} soft")
+                return {
+                    "job_title": str(parsed.get("job_title") or target_job_title or "").strip(),
+                    "required_skills": req_skills[:15],
+                    "preferred_skills": pref_skills[:8],
+                    "soft_skills": soft_skills[:5],
+                    "source": "gemini"
+                }
+        except Exception as e:
+            print(f"Flask JD Extract: Gemini failed ({e}) - using local NLP extractor")
+
+    # 2. Local deterministic fallback: split JD into Required vs Preferred sections
+    pref_split = re.split(
+        r"\b(?:preferred qualifications?|nice to have|bonus(?:\s+points?)?|good to have|desired skills?|plus if you)\b",
+        jd_clean,
+        maxsplit=1,
+        flags=re.IGNORECASE
+    )
+    req_text = pref_split[0]
+    pref_text = pref_split[1] if len(pref_split) > 1 else ""
+
+    req_found = extract_skills_from_text(req_text)
+    pref_found = [s for s in extract_skills_from_text(pref_text) if s not in req_found] if pref_text else []
+
+    if len(req_found) + len(pref_found) >= 3:
+        print(f"Flask JD Extract (Local NLP): {len(req_found)} required, {len(pref_found)} preferred")
+        return {
+            "job_title": target_job_title or "",
+            "required_skills": [s.title() if len(s) > 3 else s.upper() for s in req_found[:15]],
+            "preferred_skills": [s.title() if len(s) > 3 else s.upper() for s in pref_found[:8]],
+            "soft_skills": [],
+            "source": "local_nlp"
+        }
+
+    return None
+
+
+def _cosine_similarity(vec_a: list, vec_b: list) -> float:
+    dot = sum(a * b for a, b in zip(vec_a, vec_b))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def _tfidf_cosine_score(text_a: str, text_b: str) -> float:
+    """Pure-Python deterministic TF-IDF / token cosine similarity fallback (0-100)."""
+    def tokenize(t):
+        words = re.findall(r"[a-z][a-z0-9+#.-]{1,}", (t or "").lower())
+        return [w for w in words if len(w) > 2 and w not in _STOPWORDS_TFIDF]
+
+    tok_a = tokenize(text_a)
+    tok_b = tokenize(text_b)
+    if not tok_a or not tok_b:
+        return 0.0
+
+    cnt_a = Counter(tok_a)
+    cnt_b = Counter(tok_b)
+    vocab = set(cnt_a.keys()) | set(cnt_b.keys())
+
+    # Sublinear TF weighting
+    vec_a = [1.0 + math.log(cnt_a[w]) if cnt_a[w] > 0 else 0.0 for w in vocab]
+    vec_b = [1.0 + math.log(cnt_b[w]) if cnt_b[w] > 0 else 0.0 for w in vocab]
+    sim = _cosine_similarity(vec_a, vec_b)
+    # Typical resume-vs-JD lexical cosine ranges 0.05..0.55; map cleanly to 0..100
+    calibrated = max(0.0, min(100.0, ((sim - 0.05) / 0.45) * 100.0))
+    return round(calibrated, 1)
+
+
+def compute_semantic_alignment(resume_text: str, target_text: str) -> tuple:
+    """
+    Computes semantic alignment (0-100) between resume content and JD / role profile.
+    Primary: Gemini text embeddings (dense cosine similarity calibrated to 0-100).
+    Fallback: Pure-Python sublinear TF-IDF cosine similarity.
+    Returns: (score_0_to_100, method_name)
+    """
+    if not resume_text.strip() or not target_text.strip():
+        return 0.0, "none"
+
+    if GEMINI_API_KEY and genai:
+        for embed_model in ("models/gemini-embedding-001", "models/text-embedding-004"):
+            try:
+                res_a = genai.embed_content(
+                    model=embed_model,
+                    content=resume_text[:6000],
+                    task_type="semantic_similarity"
+                )
+                res_b = genai.embed_content(
+                    model=embed_model,
+                    content=target_text[:6000],
+                    task_type="semantic_similarity"
+                )
+                vec_a = res_a.get("embedding")
+                vec_b = res_b.get("embedding")
+                if vec_a and vec_b and len(vec_a) == len(vec_b):
+                    raw_sim = _cosine_similarity(vec_a, vec_b)
+                    # gemini-embedding-001 cosine similarity typically spans [0.55, 0.92]
+                    calibrated = max(0.0, min(100.0, ((raw_sim - 0.55) / 0.37) * 100.0))
+                    print(f"Flask Embeddings ({embed_model}): raw={raw_sim:.3f} -> calibrated={calibrated:.1f}%")
+                    return round(calibrated, 1), "gemini"
+            except Exception as e:
+                print(f"Flask Embeddings ({embed_model}) failed: {e}")
+
+    tfidf_score = _tfidf_cosine_score(resume_text, target_text)
+    print(f"Flask Embeddings (TF-IDF fallback): {tfidf_score:.1f}%")
+    return tfidf_score, "tfidf"
+
+
+def _compute_domain_evidence_score(resolved_role: str, experiences_raw, projects_raw, publications_raw) -> float:
+    """
+    Evaluates how strongly the candidate's Experience, Projects, and Publications
+    demonstrate hands-on work in the target role domain (0-100).
+    """
+    role_key = resolved_role.lower()
+    domain_keywords = []
+    for k, v in ROLE_DOMAIN_KEYWORDS.items():
+        if k in role_key or role_key in k:
+            domain_keywords = v
+            break
+    if not domain_keywords:
+        domain_keywords = ROLE_DOMAIN_KEYWORDS["software developers"]
+
+    combined = []
+    if isinstance(experiences_raw, list):
+        for e in experiences_raw:
+            if isinstance(e, dict):
+                combined.append(f"{e.get('role', '')} {e.get('company', '')} {e.get('summary', '')} {e.get('description', '')} {' '.join(e.get('points', []))}")
+            elif isinstance(e, str):
+                combined.append(e)
+    if isinstance(projects_raw, list):
+        for p in projects_raw:
+            if isinstance(p, dict):
+                combined.append(f"{p.get('title', '')} {p.get('technologies', '')} {p.get('description', '')} {p.get('summary', '')} {' '.join(p.get('points', []))}")
+            elif isinstance(p, str):
+                combined.append(p)
+    if isinstance(publications_raw, list):
+        for pub in publications_raw:
+            if isinstance(pub, dict):
+                combined.append(f"{pub.get('title', '')} {pub.get('description', '')} {pub.get('journal', '')}")
+            elif isinstance(pub, str):
+                combined.append(pub)
+
+    text_lower = " ".join(combined).lower()
+    if not text_lower.strip():
+        return 0.0
+
+    hits = sum(1 for kw in domain_keywords if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", text_lower))
+    # Hitting 6+ distinct domain keywords across experience/projects/publications = 100%
+    return round(min(100.0, (hits / 6.0) * 100.0), 1)
+
+
+# =============================================================================
+# FLASK ENDPOINT - /api/ats/parse-score (UNIFIED HYBRID ATS ENGINE)
 # =============================================================================
 @app.route("/api/ats/parse-score", methods=["POST"])
 def parse_and_score():
@@ -744,19 +1052,22 @@ def parse_and_score():
         resume_text      = payload.get("resume_text", "").strip()
         job_description  = payload.get("job_description", "").strip()
         target_job_title = payload.get("target_job_title", "").strip()
-        # Structured sections sent separately for bonus scoring
-        publications_raw    = payload.get("publications", [])
-        projects_raw        = payload.get("projects", [])
-        experiences_raw     = payload.get("experiences", [])
+        publications_raw = payload.get("publications", [])
+        projects_raw     = payload.get("projects", [])
+        experiences_raw  = payload.get("experiences", [])
+        local_quality    = payload.get("local_quality") or {}
 
         if not resume_text:
             return jsonify({
-                "score": 0, "occupationName": "Not Detected", "detectedRole": "Not Detected",
-                "matchedSkills": [], "missingSkills": [], "weightedBreakdown": [],
-                "scoreBreakdown": {}
+                "score": 0, "mode": "empty",
+                "occupationName": "Not Detected", "detectedRole": "Not Detected",
+                "matchedSkills": [], "missingSkills": [],
+                "requiredMatched": [], "requiredMissing": [],
+                "preferredMatched": [], "preferredMissing": [],
+                "weightedBreakdown": [], "scoreBreakdown": {}, "weights": {}
             })
 
-        # ── Step 1: Extract skills from full resume text ──────────────────────
+        # ── Step 1: Extract all skills from resume text + explicit skills_array ──
         resume_skills = extract_skills_from_text(resume_text)
         skills_array = payload.get("skills_array", [])
         if isinstance(skills_array, list) and skills_array:
@@ -765,152 +1076,167 @@ def parse_and_score():
                     resume_skills.append(s.strip().lower())
             resume_skills = list(set(resume_skills))
 
-        # ── Step 2: Resolve target role ───────────────────────────────────────
-        if target_job_title:
-            resolved_role = resolve_role(target_job_title)
-        else:
-            resolved_role = _detect_role_fallback(resume_text)
+        # ── Step 2: Determine Mode — JD Hybrid vs Role Benchmark ─────────────
+        jd_extracted = extract_jd_requirements(job_description, target_job_title)
+        has_jd = jd_extracted is not None
 
-        # ── Step 3: Get EMSI benchmark profile ───────────────────────────────
-        profile = get_emsi_profile(resolved_role)
-        filtered_skills = filter_skills_by_jd(profile["skills"], job_description)
-        profile["skills"] = filtered_skills
+        effective_title = target_job_title or (jd_extracted.get("job_title") if has_jd else "")
+        resolved_role = resolve_role(effective_title) if effective_title else _detect_role_fallback(resume_text)
 
-        # ── Step 4: EMSI skills match (60% of final score) ───────────────────
-        total_postings   = 0
-        matched_postings = 0
-        matched_skills   = []
-        missing_skills   = []
+        matched_skills = []
+        missing_skills = []
+        required_matched = []
+        required_missing = []
+        preferred_matched = []
+        preferred_missing = []
         weighted_breakdown = []
 
-        for sk in profile["skills"]:
-            name     = sk["name"]
-            postings = int(sk["postings"])
-            matched  = skill_in_resume(name, resume_skills)
-            total_postings += postings
-            if matched:
-                matched_postings += postings
-                matched_skills.append(name)
-            else:
-                missing_skills.append(name)
-            weighted_breakdown.append({
-                "name": str(name), "importance": float(postings), "matched": bool(matched)
-            })
+        if has_jd:
+            # ── JD-Driven Weighted Matching (Required=2.0, Preferred=1.0, Soft=0.5) ──
+            weighted_items = []
+            for s in jd_extracted["required_skills"]:
+                weighted_items.append({"name": s, "weight": 2.0, "tier": "Required"})
+            for s in jd_extracted["preferred_skills"]:
+                weighted_items.append({"name": s, "weight": 1.0, "tier": "Preferred"})
+            for s in jd_extracted.get("soft_skills", []):
+                weighted_items.append({"name": s, "weight": 0.5, "tier": "Soft Skill"})
 
-        emsi_pct = (matched_postings / (total_postings or 1)) * 100  # 0-100
-        skills_score = emsi_pct * 0.60  # 60% weight
+            total_weight = 0.0
+            matched_weight = 0.0
 
-        # ── Step 5: PUBLICATION BONUS (up to 15 points) ──────────────────────
-        # Keywords relevant to each role family for publication matching
-        ROLE_PUBLICATION_KEYWORDS = {
-            "machine learning engineer": [
-                "deep learning", "neural", "machine learning", "ai", "model", "training",
-                "bert", "gpt", "transformer", "cnn", "rnn", "lstm", "reinforcement",
-                "nlp", "computer vision", "generative", "diffusion", "classification",
-                "regression", "optimization", "gradient", "backpropagation"
-            ],
-            "data scientists": [
-                "data", "statistical", "analysis", "model", "prediction", "machine learning",
-                "regression", "classification", "clustering", "deep learning", "neural"
-            ],
-            "web developers (frontend engineer)": [
-                "web", "frontend", "react", "javascript", "ui", "ux", "performance",
-                "accessibility", "css", "rendering"
-            ],
-            "software developers": [
-                "software", "algorithm", "system", "architecture", "performance",
-                "distributed", "scalable", "microservice", "compiler", "database"
-            ],
-            "computer network architects (devops / cloud)": [
-                "cloud", "network", "distributed", "infrastructure", "kubernetes",
-                "container", "deployment", "reliability", "scalability"
-            ],
-        }
+            for item in weighted_items:
+                name = item["name"]
+                w = item["weight"]
+                tier = item["tier"]
+                matched = skill_in_resume(name, resume_skills)
+                total_weight += w
+                if matched:
+                    matched_weight += w
+                    matched_skills.append(name)
+                    if tier == "Required":
+                        required_matched.append(name)
+                    elif tier == "Preferred":
+                        preferred_matched.append(name)
+                else:
+                    missing_skills.append(name)
+                    if tier == "Required":
+                        required_missing.append(name)
+                    elif tier == "Preferred":
+                        preferred_missing.append(name)
 
-        role_key = resolved_role.lower()
-        pub_keywords = []
-        for k, v in ROLE_PUBLICATION_KEYWORDS.items():
-            if k in role_key or role_key in k:
-                pub_keywords = v
-                break
-        if not pub_keywords:
-            pub_keywords = ROLE_PUBLICATION_KEYWORDS.get("machine learning engineer", [])
+                weighted_breakdown.append({
+                    "name": str(name),
+                    "importance": float(w),
+                    "tier": tier,
+                    "matched": bool(matched)
+                })
 
-        publication_score = 0.0
-        pub_count = len(publications_raw) if isinstance(publications_raw, list) else 0
-        if pub_count > 0:
-            # Base: having any publication = 5 points
-            publication_score = 5.0
-            # Check relevance of publication content to role
-            pub_text = ""
-            if isinstance(publications_raw, list):
-                for p in publications_raw:
-                    if isinstance(p, dict):
-                        pub_text += f" {p.get('title', '')} {p.get('description', '')} {p.get('journal', '')}"
-                    elif isinstance(p, str):
-                        pub_text += f" {p}"
-            pub_text_lower = pub_text.lower()
-            # Count how many role keywords appear in publications
-            kw_hits = sum(1 for kw in pub_keywords if kw in pub_text_lower)
-            # Scale: each keyword hit = +2.5pts, cap at 20
-            relevance_bonus = min(15.0, kw_hits * 2.5)
-            publication_score = min(20.0, publication_score + relevance_bonus)
-            print(f"Flask: Publication bonus: {publication_score:.1f}/20 ({pub_count} pubs, {kw_hits} keyword hits)")
+            skills_pct = round((matched_weight / (total_weight or 1.0)) * 100.0, 1)
+            occupation_label = jd_extracted.get("job_title") or target_job_title or resolved_role
+            target_text_for_embedding = job_description
+        else:
+            # ── Role Benchmark Mode (EMSI / Lightcast postings weighted) ──────
+            profile = get_emsi_profile(resolved_role)
+            total_postings = 0
+            matched_postings = 0
 
-        # ── Step 6: PROJECT BONUS (up to 15 points) ──────────────────────────
-        project_score = 0.0
-        if isinstance(projects_raw, list) and projects_raw:
-            proj_text = ""
-            for p in projects_raw:
-                if isinstance(p, dict):
-                    proj_text += f" {p.get('title', '')} {p.get('technologies', '')} {p.get('description', '')} {' '.join(p.get('points', []))}"
-                elif isinstance(p, str):
-                    proj_text += f" {p}"
-            proj_text_lower = proj_text.lower()
-            proj_kw_hits = sum(1 for kw in pub_keywords if kw in proj_text_lower)
-            # Each relevant keyword hit in projects = 1.5 pts, cap at 15
-            project_score = min(15.0, proj_kw_hits * 1.5)
-            print(f"Flask: Project bonus: {project_score:.1f}/15 ({proj_kw_hits} keyword hits)")
+            for sk in profile["skills"]:
+                name = sk["name"]
+                postings = int(sk["postings"])
+                matched = skill_in_resume(name, resume_skills)
+                total_postings += postings
+                if matched:
+                    matched_postings += postings
+                    matched_skills.append(name)
+                    required_matched.append(name)
+                else:
+                    missing_skills.append(name)
+                    required_missing.append(name)
 
-        # ── Step 7: EXPERIENCE RELEVANCE BONUS (up to 10 points) ─────────────
-        experience_score = 0.0
-        if isinstance(experiences_raw, list) and experiences_raw:
-            exp_text = ""
-            for e in experiences_raw:
-                if isinstance(e, dict):
-                    exp_text += f" {e.get('role', '')} {e.get('company', '')} {e.get('summary', '')} {' '.join(e.get('points', []))}"
-                elif isinstance(e, str):
-                    exp_text += f" {e}"
-            exp_text_lower = exp_text.lower()
-            exp_kw_hits = sum(1 for kw in pub_keywords if kw in exp_text_lower)
-            experience_score = min(10.0, exp_kw_hits * 1.0)
-            print(f"Flask: Experience bonus: {experience_score:.1f}/10 ({exp_kw_hits} keyword hits)")
+                weighted_breakdown.append({
+                    "name": str(name),
+                    "importance": float(postings),
+                    "tier": "Benchmark",
+                    "matched": bool(matched)
+                })
 
-        # ── Step 8: Composite final score ─────────────────────────────────────
-        # NEW MODEL: EMSI skills% is the BASE score.
-        # Publications (up to +20), Projects (up to +15), Experience (up to +10) are ADDITIVE bonuses.
-        # This means a strong candidate with publications & projects gets properly rewarded
-        # even if their skills list doesn't contain every benchmark keyword verbatim.
-        final_score = min(100, round(
-            emsi_pct + publication_score + project_score + experience_score
-        ))
+            skills_pct = round((matched_postings / (total_postings or 1)) * 100.0, 1)
+            occupation_label = str(profile["title"])
+            target_text_for_embedding = f"{occupation_label}. Key skills: {', '.join(sk['name'] for sk in profile['skills'])}"
 
-        print(f"Flask: Base EMSI={emsi_pct:.1f}% | pub=+{publication_score:.1f} | "
-              f"proj=+{project_score:.1f} | exp=+{experience_score:.1f} -> FINAL={final_score}%")
+        # ── Step 3: Semantic & Domain Alignment (0-100) ──────────────────────
+        embed_score, embed_method = compute_semantic_alignment(resume_text, target_text_for_embedding)
+        domain_evidence = _compute_domain_evidence_score(
+            resolved_role, experiences_raw, projects_raw, publications_raw
+        )
+        # Blend embedding similarity (65%) + concrete domain evidence in exp/projects/pubs (35%)
+        semantic_alignment = round((embed_score * 0.65) + (domain_evidence * 0.35), 1)
+
+        # ── Step 4: Content & Impact + Structure & Format (0-100 each) ───────
+        # Use frontend calibrated breakdown if provided; otherwise estimate cleanly from text
+        if isinstance(local_quality, dict) and "contentScore" in local_quality:
+            content_impact = float(local_quality.get("contentScore", 0))
+            sections_score = float(local_quality.get("sectionsScore", 0))
+            formatting_score = float(local_quality.get("formattingScore", 0))
+            structure_format = round((sections_score * 0.55) + (formatting_score * 0.45), 1)
+        else:
+            # Standalone fallback if called directly without local_quality
+            word_count = len(resume_text.split())
+            has_metrics = len(re.findall(r"\d+\s*%|\$\d+|\b\d+x\b", resume_text, flags=re.IGNORECASE))
+            content_impact = round(min(100.0, 40.0 + has_metrics * 12.0), 1)
+            structure_format = round(min(100.0, (word_count / 350.0) * 100.0), 1)
+
+        # ── Step 5: Calibrated, Strictly Bounded 0–100 Composite Score ───────
+        if has_jd:
+            weights = {
+                "skillsMatch": 40,
+                "semanticAlignment": 20,
+                "contentImpact": 25,
+                "structureFormat": 15
+            }
+        else:
+            weights = {
+                "skillsMatch": 35,
+                "semanticAlignment": 15,
+                "contentImpact": 30,
+                "structureFormat": 20
+            }
+
+        final_score = round(
+            (skills_pct * weights["skillsMatch"] / 100.0)
+            + (semantic_alignment * weights["semanticAlignment"] / 100.0)
+            + (content_impact * weights["contentImpact"] / 100.0)
+            + (structure_format * weights["structureFormat"] / 100.0)
+        )
+        final_score = max(0, min(100, int(final_score)))
+
+        print(
+            f"Flask ATS ({'JD_HYBRID' if has_jd else 'ROLE_BENCHMARK'}): "
+            f"skills={skills_pct}% | semantic={semantic_alignment}% ({embed_method}) | "
+            f"content={content_impact}% | format={structure_format}% -> FINAL={final_score}%"
+        )
 
         return jsonify({
-            "score":             int(final_score),
-            "occupationName":    str(profile["title"]),
+            "score":             final_score,
+            "mode":              "jd_hybrid" if has_jd else "role_benchmark",
+            "occupationName":    str(occupation_label),
             "detectedRole":      str(resolved_role),
             "matchedSkills":     matched_skills,
             "missingSkills":     missing_skills,
+            "requiredMatched":   required_matched,
+            "requiredMissing":   required_missing,
+            "preferredMatched":  preferred_matched,
+            "preferredMissing":  preferred_missing,
             "weightedBreakdown": weighted_breakdown,
-            "jdFiltered":        len(job_description.split()) >= JD_MIN_WORDS,
+            "jdExtracted":       has_jd,
+            "jdSource":          jd_extracted.get("source") if has_jd else "benchmark",
+            "embeddingUsed":     embed_method,
+            "weights":           weights,
             "scoreBreakdown": {
-                "skillsMatch":    round(emsi_pct, 1),
-                "publications":   round(publication_score, 1),
-                "projects":       round(project_score, 1),
-                "experience":     round(experience_score, 1),
+                "skillsMatch":       round(skills_pct, 1),
+                "semanticAlignment": round(semantic_alignment, 1),
+                "contentImpact":     round(content_impact, 1),
+                "structureFormat":   round(structure_format, 1),
             }
         })
 

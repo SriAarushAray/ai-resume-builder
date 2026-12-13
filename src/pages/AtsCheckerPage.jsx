@@ -1,10 +1,10 @@
 import { useState, useMemo } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { calculateAtsScore, getAtsSuggestions } from "../utils/atsScorer";
+import { Link } from "react-router-dom";
+import { calculateAtsScore, calculateAtsBreakdown, getAtsSuggestions } from "../utils/atsScorer";
 import { extractTextFromPdf, parseResumeText } from "../utils/pdfParser";
+import { deleteResumeFromFirestore } from "../utils/firestoreSync";
 
 function AtsCheckerPage() {
-  const navigate = useNavigate();
   const userEmail = localStorage.getItem("userEmail") || "anonymous";
   const resumesKey = `savedResumes_${userEmail}`;
 
@@ -42,6 +42,45 @@ function AtsCheckerPage() {
   const [targetTitle, setTargetTitle] = useState("");
   const [onetData, setOnetData] = useState(null);
   const [isScanningEmsi, setIsScanningEmsi] = useState(false);
+  const [scanError, setScanError] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+
+  const removeResumeFromStorage = (resumeId) => {
+    try {
+      Object.keys(localStorage).forEach((k) => {
+        if (k === "savedResumes" || k.startsWith("savedResumes_")) {
+          const list = JSON.parse(localStorage.getItem(k) || "[]");
+          if (Array.isArray(list)) {
+            const filtered = list.filter((item) => item && item.id !== resumeId);
+            if (filtered.length !== list.length) {
+              localStorage.setItem(k, JSON.stringify(filtered));
+            }
+          }
+        }
+      });
+    } catch (err) {
+      console.error("Failed to remove resume from localStorage:", err);
+    }
+    deleteResumeFromFirestore(userEmail, resumeId);
+  };
+
+  const handleDeleteResume = (e, resumeId) => {
+    e.stopPropagation();
+    removeResumeFromStorage(resumeId);
+    setConfirmDeleteId(null);
+
+    setResumes((prev) => {
+      const updated = prev.filter((r) => r.id !== resumeId);
+      if (selectedId === resumeId) {
+        const nextId = updated[0]?.id || null;
+        setSelectedId(nextId);
+        setOnetData(null);
+        setScanError("");
+        if (!nextId) setShowUploader(true);
+      }
+      return updated;
+    });
+  };
 
   const PARSE_STEPS = [
     { title: "Analyzing PDF Document", desc: "Reading text vectors and identifying sections..." },
@@ -116,22 +155,23 @@ function AtsCheckerPage() {
   };
 
   const handleEmsiScan = async () => {
-    if (!selectedResume || !targetTitle.trim()) return;
+    if (!selectedResume || (!targetTitle.trim() && !targetJd.trim())) return;
     setIsScanningEmsi(true);
+    setScanError("");
     try {
-      // Serialize ALL resume data to text for SkillNER extraction
+      // Serialize ALL resume data to text for SkillNER + Semantic Embedding analysis
       const personal = selectedResume.data?.personal || {};
       const skills = Array.isArray(selectedResume.data?.skills) ? selectedResume.data.skills : [];
 
       const experiences = Array.isArray(selectedResume.data?.experiences)
         ? selectedResume.data.experiences.map(e =>
-            `${e.company || ""} ${e.role || ""} ${e.summary || ""} ${(e.points || []).join(" ")}`
+            `${e.company || ""} ${e.role || ""} ${e.summary || ""} ${e.description || ""} ${(e.points || []).join(" ")}`
           ).join("\n")
         : "";
 
       const projects = Array.isArray(selectedResume.data?.projects)
         ? selectedResume.data.projects.map(p =>
-            `${p.title || ""} ${p.technologies || ""} ${p.description || ""} ${(p.points || []).join(" ")}`
+            `${p.title || ""} ${p.technologies || ""} ${p.description || ""} ${p.summary || ""} ${(p.points || []).join(" ")}`
           ).join("\n")
         : "";
 
@@ -144,17 +184,21 @@ function AtsCheckerPage() {
 
       // Include achievements, certificates, responsibilities
       const achievements = Array.isArray(selectedResume.data?.achievements)
-        ? selectedResume.data.achievements.join("\n")
+        ? selectedResume.data.achievements.map(a =>
+            typeof a === "string" ? a : `${a.title || ""} ${a.description || ""} ${a.desc || ""}`
+          ).join("\n")
         : "";
 
       const certificates = Array.isArray(selectedResume.data?.certificates)
         ? selectedResume.data.certificates.map(c =>
-            typeof c === "string" ? c : `${c.name || ""} ${c.issuer || ""} ${c.description || ""}`
+            typeof c === "string" ? c : `${c.name || ""} ${c.title || ""} ${c.issuer || ""} ${c.description || ""}`
           ).join("\n")
         : "";
 
       const responsibilities = Array.isArray(selectedResume.data?.responsibilities)
-        ? selectedResume.data.responsibilities.join("\n")
+        ? selectedResume.data.responsibilities.map(r =>
+            typeof r === "string" ? r : `${r.role || ""} ${r.desc || ""} ${r.description || ""}`
+          ).join("\n")
         : "";
 
       const resumeText = [
@@ -170,6 +214,7 @@ function AtsCheckerPage() {
         responsibilities ? `Responsibilities: ${responsibilities}` : "",
       ].filter(Boolean).join("\n").trim();
 
+      const qualityBreakdown = calculateAtsBreakdown(selectedResume.data);
 
       // Call Flask via Vite proxy (/flask → http://localhost:5001)
       const response = await fetch("/flask/api/ats/parse-score", {
@@ -179,11 +224,15 @@ function AtsCheckerPage() {
           resume_text: resumeText,
           target_job_title: targetTitle.trim(),
           skills_array: skills,
-          job_description: targetJd || "",
-          // Structured arrays for multi-dimensional bonus scoring
+          job_description: targetJd.trim(),
           publications: selectedResume.data?.publications || [],
           projects: selectedResume.data?.projects || [],
           experiences: selectedResume.data?.experiences || [],
+          local_quality: {
+            contentScore: qualityBreakdown.contentScore,
+            sectionsScore: qualityBreakdown.sectionsScore,
+            formattingScore: qualityBreakdown.formattingScore,
+          },
         })
       });
 
@@ -191,18 +240,29 @@ function AtsCheckerPage() {
         const result = await response.json();
         setOnetData({
           score: result.score,
-          occupationName: result.occupationName || result.detectedRole || targetTitle,
+          mode: result.mode || "role_benchmark",
+          occupationName: result.occupationName || result.detectedRole || targetTitle || "Target Role",
           matchedSkills: result.matchedSkills || [],
           missingSkills: result.missingSkills || [],
+          requiredMatched: result.requiredMatched || [],
+          requiredMissing: result.requiredMissing || [],
+          preferredMatched: result.preferredMatched || [],
+          preferredMissing: result.preferredMissing || [],
           weightedBreakdown: result.weightedBreakdown || [],
           scoreBreakdown: result.scoreBreakdown || {},
+          weights: result.weights || {},
+          jdExtracted: !!result.jdExtracted,
+          jdSource: result.jdSource || "benchmark",
+          embeddingUsed: result.embeddingUsed || "tfidf",
         });
       } else {
         const errText = await response.text();
         console.error("Flask ATS endpoint error:", response.status, errText);
+        setScanError("ATS backend returned an error. Make sure the Python server is running on port 5001.");
       }
     } catch (err) {
-      console.error("EMSI scan failed (is the Python server running on port 5001?):", err);
+      console.error("Hybrid ATS scan failed (is the Python server running on port 5001?):", err);
+      setScanError("Could not reach the Python ATS server on port 5001. Start python_server/app.py and try again.");
     } finally {
       setIsScanningEmsi(false);
     }
@@ -334,73 +394,59 @@ function AtsCheckerPage() {
     [resumes, selectedId]
   );
 
-  const score = useMemo(
-    () => (selectedResume?.data ? calculateAtsScore(selectedResume.data) : null),
+  const localBreakdown = useMemo(
+    () => (selectedResume?.data ? calculateAtsBreakdown(selectedResume.data) : null),
     [selectedResume]
   );
+
+  const score = localBreakdown ? localBreakdown.totalScore : null;
 
   const suggestions = useMemo(
     () => (selectedResume?.data ? getAtsSuggestions(selectedResume.data) : []),
     [selectedResume]
   );
 
-  const jdKeywords = useMemo(() => {
-    if (!targetJd.trim()) return null;
-    const text = targetJd.toLowerCase();
-    
-    const candidates = [
-      "react", "javascript", "typescript", "node.js", "express", "sql", "postgres", 
-      "mongodb", "docker", "kubernetes", "aws", "gcp", "azure", "git", "github", 
-      "ci/cd", "agile", "scrum", "jest", "unit testing", "graphql", "restful", "apis"
-    ];
-    
-    const matched = [];
-    const missing = [];
-    
-    const resumeText = selectedResume?.data
-      ? JSON.stringify(selectedResume.data).toLowerCase()
-      : "";
-
-    candidates.forEach(skill => {
-      if (text.includes(skill)) {
-        if (resumeText.includes(skill)) {
-          matched.push(skill.toUpperCase());
-        } else {
-          missing.push(skill.toUpperCase());
-        }
-      }
-    });
-
-    const total = matched.length + missing.length;
-    const matchScore = total > 0 ? Math.round((matched.length / total) * 100) : 100;
-    
-    return { matched, missing, matchScore };
-  }, [targetJd, selectedResume]);
-
   const mergedSuggestions = useMemo(() => {
     const base = [...suggestions];
-    if (onetData && onetData.missingSkills && onetData.missingSkills.length > 0) {
-      onetData.missingSkills.forEach((sk, idx) => {
-        base.unshift({
-          id: `onet_missing_${idx}`,
-          text: `EMSI skills benchmark indicates "${sk}" is a key skill for this role, but it's currently missing.`,
-          impact: "High",
-          type: "EMSI Gaps"
+    if (onetData) {
+      const reqMissing = onetData.requiredMissing || [];
+      const prefMissing = onetData.preferredMissing || [];
+
+      if (prefMissing.length > 0) {
+        prefMissing.forEach((sk, idx) => {
+          base.unshift({
+            id: `pref_missing_${idx}`,
+            text: `Preferred skill "${sk}" appears in the target job description. Adding it (if accurate) will strengthen your match.`,
+            impact: "Medium",
+            type: "Preferred Skill"
+          });
         });
-      });
-    }
-    if (jdKeywords && jdKeywords.missing.length > 0) {
-      jdKeywords.missing.forEach((sk, idx) => {
-        base.unshift({
-          id: `jd_missing_${idx}`,
-          text: `Target job description requires "${sk}" keyword, which is currently missing from your resume.`,
-          impact: "High",
-          type: "JD Gaps"
+      }
+
+      if (reqMissing.length > 0) {
+        reqMissing.forEach((sk, idx) => {
+          base.unshift({
+            id: `req_missing_${idx}`,
+            text: onetData.jdExtracted
+              ? `Required skill "${sk}" from the job description is missing from your resume.`
+              : `Industry benchmark indicates "${sk}" is a core skill for ${onetData.occupationName}, but it's currently missing.`,
+            impact: "High",
+            type: onetData.jdExtracted ? "Required Skill" : "Role Gap"
+          });
         });
-      });
+      } else if (onetData.missingSkills?.length > 0 && prefMissing.length === 0) {
+        onetData.missingSkills.forEach((sk, idx) => {
+          base.unshift({
+            id: `onet_missing_${idx}`,
+            text: `Key skill "${sk}" is missing for ${onetData.occupationName}.`,
+            impact: "High",
+            type: "Role Gap"
+          });
+        });
+      }
     }
     return base;
-  }, [suggestions, jdKeywords, onetData]);
+  }, [suggestions, onetData]);
 
   const activeScore = onetData ? onetData.score : score;
   const isEmsiActive = !!onetData;
@@ -518,30 +564,88 @@ function AtsCheckerPage() {
                   rScore >= 80 ? "text-emerald-400" :
                   rScore >= 60 ? "text-amber-400" :
                   "text-rose-400";
+                const isConfirming = confirmDeleteId === r.id;
 
                 return (
-                  <button
+                  <div
                     key={r.id}
+                    role="button"
+                    tabIndex={0}
                     onClick={() => {
                       setSelectedId(r.id);
                       setShowUploader(false);
+                      setOnetData(null);
+                      setScanError("");
+                      setConfirmDeleteId(null);
                     }}
-                    className={`w-full text-left px-4 py-3.5 rounded-2xl border transition-all duration-200 ${
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedId(r.id);
+                        setShowUploader(false);
+                        setOnetData(null);
+                        setScanError("");
+                        setConfirmDeleteId(null);
+                      }
+                    }}
+                    className={`group w-full text-left px-4 py-3.5 rounded-2xl border transition-all duration-200 cursor-pointer ${
                       !showUploader && selectedId === r.id
                         ? "bg-white/[0.08] border-white/[0.15] shadow-lg"
                         : "bg-white/[0.03] border-white/[0.06] hover:bg-white/[0.06] hover:border-white/[0.10]"
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <p className="text-sm font-semibold text-white truncate">{r.name || "Untitled Resume"}</p>
                         <p className="text-[11px] text-slate-500 mt-0.5">
                           Edited {r.lastEdited ? new Date(r.lastEdited).toLocaleDateString() : "–"}
                         </p>
                       </div>
-                      <span className={`text-sm font-extrabold shrink-0 ${rColor}`}>
-                        {rScore !== null ? `${rScore}` : "–"}
-                      </span>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className={`text-sm font-extrabold ${rColor}`}>
+                          {rScore !== null ? `${rScore}` : "–"}
+                        </span>
+
+                        {isConfirming ? (
+                          <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              onClick={(e) => handleDeleteResume(e, r.id)}
+                              className="px-2 py-0.5 text-[10px] font-bold rounded-md bg-rose-500/20 border border-rose-500/40 text-rose-300 hover:bg-rose-500/30 transition-colors"
+                              title="Confirm delete"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDeleteId(null);
+                              }}
+                              className="px-1.5 py-0.5 text-[10px] font-semibold rounded-md bg-white/[0.06] text-slate-400 hover:text-white transition-colors"
+                              title="Cancel"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDeleteId(r.id);
+                            }}
+                            className="p-1 rounded-lg text-slate-500 opacity-60 group-hover:opacity-100 hover:text-rose-400 hover:bg-rose-500/10 transition-all"
+                            title="Delete resume"
+                            aria-label={`Delete ${r.name || "Untitled Resume"}`}
+                          >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="w-3.5 h-3.5">
+                              <path strokeLinecap="round" strokeLinejoin="round" d="m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 0 0-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" />
+                            </svg>
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     {/* Score mini-bar */}
@@ -553,7 +657,7 @@ function AtsCheckerPage() {
                         style={{ width: `${rScore || 0}%` }}
                       />
                     </div>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -608,11 +712,11 @@ function AtsCheckerPage() {
 
                     <button
                       onClick={handleEmsiScan}
-                      disabled={isScanningEmsi || !targetTitle.trim()}
+                      disabled={isScanningEmsi || (!targetTitle.trim() && !targetJd.trim())}
                       className={`w-full py-2.5 rounded-xl font-bold transition-all text-xs flex items-center justify-center gap-1.5 ${
                         isScanningEmsi
                           ? "bg-slate-800 text-slate-500 cursor-wait"
-                          : !targetTitle.trim()
+                          : !targetTitle.trim() && !targetJd.trim()
                           ? "bg-white/5 border border-white/10 text-slate-500 cursor-not-allowed"
                           : "bg-gradient-to-r from-emerald-400 to-cyan-500 hover:from-emerald-300 hover:to-cyan-400 text-black font-extrabold shadow-[0_0_15px_rgba(16,185,129,0.15)] active:scale-95 cursor-pointer"
                       }`}
@@ -623,17 +727,23 @@ function AtsCheckerPage() {
                             <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
                             <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" />
                           </svg>
-                          Running EMSI Audit...
+                          Running Hybrid ATS Audit...
                         </>
                       ) : (
                         <>
                           <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2">
                             <path strokeLinecap="round" strokeLinejoin="round" d="m21 21-5.197-5.197m0 0A7.5 7.5 0 1 0 5.196 5.196a7.5 7.5 0 0 0 10.607 10.607Z" />
                           </svg>
-                          Run EMSI Skills Alignment Scan
+                          {targetJd.trim() ? "Run Full JD + Semantic ATS Scan" : "Run Role Benchmark ATS Scan"}
                         </>
                       )}
                     </button>
+
+                    {scanError && (
+                      <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2">
+                        {scanError}
+                      </p>
+                    )}
                   </div>
 
                   {/* Score Gauge Card */}
@@ -656,7 +766,7 @@ function AtsCheckerPage() {
                               {activeScore !== null ? `${activeScore}%` : "–"}
                             </span>
                             <span className="text-[9px] font-bold text-slate-400 uppercase tracking-widest mt-0.5">
-                              {isEmsiActive ? "EMSI Match" : "General"}
+                              {isEmsiActive ? (onetData.jdExtracted ? "JD Hybrid" : "Role Match") : "General ATS"}
                             </span>
                           </div>
                         </div>
@@ -666,14 +776,13 @@ function AtsCheckerPage() {
                       <div className="flex-1">
                         <h3 className={`text-xl font-bold mb-1 ${scoreColor}`}>{scoreLabel}</h3>
                         <p className="text-sm text-slate-400 leading-relaxed mb-4">
-                          {isEmsiActive 
-                            ? `Your resume has an ${activeScore}% skills match with the live industry benchmark for ${onetData.occupationName}. Check the missing skills checklist below to align it perfectly.`
+                          {isEmsiActive
+                            ? `Unified ATS score of ${activeScore}% for ${onetData.occupationName}, combining ${onetData.jdExtracted ? "JD required/preferred skills" : "industry benchmark skills"}, semantic alignment (${onetData.embeddingUsed === "gemini" ? "Gemini Embeddings" : "TF-IDF"}), content impact, and ATS formatting.`
                             : activeScore >= 80
-                            ? "Your resume is well-optimized for ATS. Strong use of keywords, metrics, and structure. Keep it up!"
+                            ? "Your resume is well-optimized for ATS. Strong use of metrics, action verbs, and structure. Paste a target job title or JD above to run a role-specific match."
                             : activeScore >= 60
-                            ? "Good base! A few targeted improvements below will push your score into the 'Excellent' range."
+                            ? "Good base! Resolving the targeted improvements below will push your score into the 'Excellent' range."
                             : "Your resume needs attention. Resolve the high-impact issues in the checklist below to significantly boost your score."}
-                          {jdKeywords && ` (Target JD Keyword Match: ${jdKeywords.matchScore}%)`}
                         </p>
                         <Link
                           to={`/builder/${selectedResume.id}`}
@@ -687,60 +796,133 @@ function AtsCheckerPage() {
                       </div>
                     </div>
 
-                    {/* Score breakdown bar */}
-                    <div className="mt-5 pt-4 border-t border-white/[0.06] grid grid-cols-3 gap-3 text-center">
-                      {[
-                        { label: "Section Completeness", max: 40, hint: "Personal, skills, education, experience, projects" },
-                        { label: "Content Quality", max: 40, hint: "Action verbs, word count, quantitative metrics" },
-                        { label: "Format & Socials", max: 20, hint: "Font size, spacing, LinkedIn, GitHub/Portfolio" },
-                      ].map((cat) => (
-                        <div key={cat.label} className="bg-white/[0.03] rounded-xl p-3 border border-white/[0.06]">
-                          <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider mb-1">{cat.label}</p>
-                          <p className="text-[11px] text-slate-500 leading-snug">{cat.hint}</p>
-                          <p className="text-xs font-semibold text-slate-300 mt-1.5">Max {cat.max} pts</p>
-                        </div>
-                      ))}
+                    {/* Live Calibrated Score Breakdown */}
+                    <div className={`mt-5 pt-4 border-t border-white/[0.06] grid gap-3 ${isEmsiActive ? "grid-cols-2 md:grid-cols-4" : "grid-cols-3"}`}>
+                      {(isEmsiActive
+                        ? [
+                            {
+                              label: "Skills & Keywords",
+                              value: Math.round(onetData.scoreBreakdown?.skillsMatch ?? 0),
+                              weight: onetData.weights?.skillsMatch ?? 40,
+                              hint: onetData.jdExtracted ? "Required (2x) & Preferred (1x)" : "Industry benchmark postings"
+                            },
+                            {
+                              label: "Semantic Match",
+                              value: Math.round(onetData.scoreBreakdown?.semanticAlignment ?? 0),
+                              weight: onetData.weights?.semanticAlignment ?? 20,
+                              hint: "Experience & domain alignment"
+                            },
+                            {
+                              label: "Content & Impact",
+                              value: Math.round(onetData.scoreBreakdown?.contentImpact ?? 0),
+                              weight: onetData.weights?.contentImpact ?? 25,
+                              hint: "Metrics, action verbs, clarity"
+                            },
+                            {
+                              label: "Structure & Format",
+                              value: Math.round(onetData.scoreBreakdown?.structureFormat ?? 0),
+                              weight: onetData.weights?.structureFormat ?? 15,
+                              hint: "Sections, length, readability"
+                            },
+                          ]
+                        : [
+                            {
+                              label: "Content & Impact",
+                              value: localBreakdown?.contentScore ?? 0,
+                              weight: 40,
+                              hint: "Real metrics, action verbs, clarity"
+                            },
+                            {
+                              label: "Section Completeness",
+                              value: localBreakdown?.sectionsScore ?? 0,
+                              weight: 30,
+                              hint: "Contact, summary, skills, edu, exp"
+                            },
+                            {
+                              label: "ATS Formatting",
+                              value: localBreakdown?.formattingScore ?? 0,
+                              weight: 30,
+                              hint: "Word count, font, spacing, links"
+                            },
+                          ]
+                      ).map((cat) => {
+                        const barColor =
+                          cat.value >= 80 ? "bg-emerald-500" : cat.value >= 60 ? "bg-amber-500" : "bg-rose-500";
+                        const txtColor =
+                          cat.value >= 80 ? "text-emerald-400" : cat.value >= 60 ? "text-amber-400" : "text-rose-400";
+                        return (
+                          <div key={cat.label} className="bg-white/[0.03] rounded-xl p-3 border border-white/[0.06] text-left">
+                            <div className="flex items-center justify-between gap-1 mb-1">
+                              <p className="text-[10px] font-bold text-slate-300 uppercase tracking-wider truncate">{cat.label}</p>
+                              <span className={`text-xs font-extrabold ${txtColor}`}>{cat.value}%</span>
+                            </div>
+                            <div className="w-full h-1.5 bg-white/[0.06] rounded-full overflow-hidden mb-1.5">
+                              <div className={`h-full rounded-full transition-all duration-700 ${barColor}`} style={{ width: `${cat.value}%` }} />
+                            </div>
+                            <p className="text-[10px] text-slate-500 leading-snug">{cat.hint}</p>
+                            <p className="text-[9px] font-semibold text-slate-400 mt-1">Weight: {cat.weight}%</p>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
 
-                  {/* EMSI Skills Alignment Breakdown */}
+                  {/* Skills Alignment Breakdown */}
                   {onetData && (() => {
-                    const maxPostings = Math.max(...(onetData.weightedBreakdown?.map(item => item.importance) || [1]));
+                    const maxImportance = Math.max(...(onetData.weightedBreakdown?.map(item => item.importance) || [1]));
                     return (
                       <div className="rounded-3xl border border-white/[0.08] bg-white/[0.02] p-6 space-y-4">
                         <div className="flex items-center justify-between border-b border-white/5 pb-3">
                           <div>
-                            <h3 className="text-sm font-bold text-white">EMSI Skills Alignment Breakdown</h3>
+                            <h3 className="text-sm font-bold text-white">
+                              {onetData.jdExtracted ? "Job Description Skills Breakdown" : "Industry Skills Alignment Breakdown"}
+                            </h3>
                             <p className="text-[11px] text-slate-400 mt-0.5">
-                              Matched role: <span className="text-violet-400 font-semibold">{onetData.occupationName}</span>
+                              Target role: <span className="text-violet-400 font-semibold">{onetData.occupationName}</span>
+                              {" · "}
+                              <span className="text-emerald-400 font-semibold">{onetData.matchedSkills.length} matched</span>
+                              {" / "}
+                              <span className="text-rose-400 font-semibold">{onetData.missingSkills.length} missing</span>
                             </p>
                           </div>
-                          <span className="text-xs font-semibold px-2 py-0.5 bg-violet-500/10 text-violet-400 rounded-full border border-violet-500/20">
-                            Live Posting Weights
+                          <span className="text-xs font-semibold px-2.5 py-0.5 bg-violet-500/10 text-violet-400 rounded-full border border-violet-500/20">
+                            {onetData.jdExtracted ? "JD Extracted (Required 2x)" : "Benchmark Weights"}
                           </span>
                         </div>
 
-                        <div className="grid md:grid-cols-2 gap-4">
+                        <div className="grid md:grid-cols-2 gap-3">
                           {onetData.weightedBreakdown?.map((item, idx) => (
                             <div key={idx} className="p-3 bg-white/[0.02] border border-white/[0.06] rounded-xl flex items-center justify-between gap-3">
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center justify-between gap-2">
-                                  <span className="text-xs font-semibold text-slate-300 truncate">{item.name}</span>
-                                  <span className="text-[10px] text-slate-500 font-medium">Demand: {item.importance.toLocaleString()} jobs</span>
+                                  <span className="text-xs font-semibold text-slate-200 truncate">{item.name}</span>
+                                  <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded uppercase tracking-wide ${
+                                    item.tier === "Required"
+                                      ? "bg-violet-500/15 text-violet-300"
+                                      : item.tier === "Preferred"
+                                      ? "bg-amber-500/10 text-amber-300"
+                                      : item.tier === "Soft Skill"
+                                      ? "bg-cyan-500/10 text-cyan-300"
+                                      : "text-slate-500"
+                                  }`}>
+                                    {item.tier && item.tier !== "Benchmark"
+                                      ? item.tier
+                                      : `Demand: ${item.importance.toLocaleString()}`}
+                                  </span>
                                 </div>
                                 <div className="w-full h-1 bg-white/[0.05] rounded-full mt-2 overflow-hidden">
-                                  <div 
-                                    className={`h-full rounded-full transition-all duration-500 ${item.matched ? "bg-violet-400" : "bg-slate-700"}`} 
-                                    style={{ width: `${(item.importance / maxPostings) * 100}%` }}
+                                  <div
+                                    className={`h-full rounded-full transition-all duration-500 ${item.matched ? "bg-emerald-400" : "bg-rose-500/50"}`}
+                                    style={{ width: `${(item.importance / maxImportance) * 100}%` }}
                                   />
                                 </div>
                               </div>
                               <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full border shrink-0 uppercase tracking-wide ${
-                                item.matched 
-                                  ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400" 
+                                item.matched
+                                  ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-400"
                                   : "bg-rose-500/10 border-rose-500/20 text-rose-400"
                               }`}>
-                                {item.matched ? "Passed" : "Gap"}
+                                {item.matched ? "Matched" : "Missing"}
                               </span>
                             </div>
                           ))}
