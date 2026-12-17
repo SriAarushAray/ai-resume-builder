@@ -17,14 +17,62 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
 
-// Configure CORS so React (on port 5173) can talk to Express (on port 5000)
+// Hide Express fingerprint header
+app.disable("x-powered-by");
+app.set("trust proxy", 1);
+
+// Security response headers
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  next();
+});
+
+// Configure CORS so React frontend can talk to Express safely
+const allowedOrigins = FRONTEND_URL.split(",").map((u) => u.trim()).filter(Boolean);
 app.use(cors({
-  origin: FRONTEND_URL,
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+    return callback(new Error("Not allowed by CORS"));
+  },
   credentials: true
 }));
 
-// Express parses incoming JSON requests automatically
-app.use(express.json());
+// Cap JSON body size to prevent oversized payload abuse
+app.use(express.json({ limit: "256kb" }));
+
+// Lightweight per-IP sliding-window rate limiter (protects AI & OAuth endpoints)
+function createRateLimiter({ windowMs, max, message }) {
+  const hits = new Map();
+  return (req, res, next) => {
+    const ip = req.ip || req.socket?.remoteAddress || "unknown";
+    const now = Date.now();
+    const record = hits.get(ip);
+    if (!record || now > record.resetAt) {
+      hits.set(ip, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+    record.count += 1;
+    if (record.count > max) {
+      const retryAfter = Math.max(1, Math.ceil((record.resetAt - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfter));
+      return res.status(429).json({ error: message || "Too many requests. Please try again shortly." });
+    }
+    return next();
+  };
+}
+
+app.use("/api/ai", createRateLimiter({ windowMs: 60 * 1000, max: 30, message: "AI rate limit exceeded (30 requests/min). Please wait a moment." }));
+app.use("/api/auth", createRateLimiter({ windowMs: 60 * 1000, max: 20, message: "Too many authentication attempts. Please wait a minute." }));
+
+// Health check endpoint for Render & production smoke tests
+app.get("/api/health", (req, res) => {
+  res.json({ status: "ok", service: "resumiq-express-api", timestamp: new Date().toISOString() });
+});
 
 // Print setup info on start
 const hasGitHubKeys = !!(process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET);
@@ -233,7 +281,7 @@ app.get("/api/auth/github/callback", async (req, res) => {
             importType: "GITHUB",
             user: ${JSON.stringify(userData)},
             resume: ${JSON.stringify(resumePayload)}
-          }, "*");
+          }, ${JSON.stringify(FRONTEND_URL.split(",")[0].trim())});
           window.close();
         </script>
       </body>
@@ -376,7 +424,7 @@ app.get("/api/auth/linkedin/callback", async (req, res) => {
             importType: "LINKEDIN",
             user: ${JSON.stringify(userData)},
             resume: ${JSON.stringify(resumePayload)}
-          }, "*");
+          }, ${JSON.stringify(FRONTEND_URL.split(",")[0].trim())});
           window.close();
         </script>
       </body>
@@ -2960,6 +3008,18 @@ Target Role: ${targetTitle || ""}
     console.error("Backend Express: Crash in /api/ats/analyze:", error);
     return res.status(500).json({ error: "Internal server error during resume analysis." });
   }
+});
+
+// Global error handler — prevents stack trace leaks in production
+app.use((err, req, res, next) => {
+  if (err && err.type === "entity.too.large") {
+    return res.status(413).json({ error: "Request payload too large (max 256KB)." });
+  }
+  if (err && err.message === "Not allowed by CORS") {
+    return res.status(403).json({ error: "Origin not allowed by CORS policy." });
+  }
+  console.error("Express unhandled error:", err?.message || err);
+  return res.status(err?.status || 500).json({ error: "Internal server error." });
 });
 
 // Start listening for web requests

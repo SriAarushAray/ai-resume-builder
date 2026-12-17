@@ -105,6 +105,29 @@ function AtsCheckerPage() {
 
   const triggerParser = async (file) => {
     if (!file) return;
+
+    // Secure file upload validation: enforce PDF extension/MIME, 5MB limit, and %PDF- magic bytes
+    const MAX_PDF_BYTES = 5 * 1024 * 1024;
+    const isPdfType = file.type === "application/pdf" || file.name?.toLowerCase().endsWith(".pdf");
+    if (!isPdfType) {
+      alert("Only PDF files (.pdf) are supported.");
+      return;
+    }
+    if (file.size > MAX_PDF_BYTES) {
+      alert("File exceeds the 5MB maximum size limit.");
+      return;
+    }
+    try {
+      const headerSlice = await file.slice(0, 5).text();
+      if (!headerSlice.startsWith("%PDF-")) {
+        alert("The selected file is not a valid PDF document.");
+        return;
+      }
+    } catch {
+      alert("Could not validate the uploaded PDF file.");
+      return;
+    }
+
     setIsParsing(true);
     setParseStep(0);
 

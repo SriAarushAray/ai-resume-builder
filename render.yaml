@@ -6,6 +6,7 @@ services:
     rootDir: server
     dockerfilePath: ./Dockerfile
     plan: free
+    healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
@@ -35,6 +36,10 @@ services:
     plan: free
     healthCheckPath: /health
     envVars:
+      - key: FLASK_ENV
+        value: production
+      - key: FRONTEND_URL
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: LIGHTCAST_CLIENT_ID

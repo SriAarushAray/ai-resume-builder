@@ -4,7 +4,8 @@ import os
 import re
 import json
 import math
-from collections import Counter
+import time
+from collections import Counter, defaultdict
 
 # Force UTF-8 output so Windows console doesn't crash on any Unicode in print()
 if sys.stdout.encoding != 'utf-8':
@@ -53,7 +54,43 @@ else:
     print("WARNING: GEMINI_API_KEY not found in root .env file")
 
 app = Flask(__name__)
-CORS(app)
+app.config["MAX_CONTENT_LENGTH"] = 512 * 1024  # 512 KB max JSON payload
+
+_FRONTEND_ORIGINS = [
+    o.strip() for o in os.getenv("FRONTEND_URL", "http://localhost:5173,http://localhost:3000").split(",") if o.strip()
+]
+CORS(app, origins=_FRONTEND_ORIGINS if os.getenv("FLASK_ENV") == "production" else "*")
+
+# Per-IP sliding-window rate limiter (30 req/min on AI & ATS endpoints)
+_RATE_BUCKETS = defaultdict(list)
+_RATE_WINDOW_SEC = 60
+_RATE_MAX_REQ = 30
+
+
+@app.before_request
+def _enforce_rate_limit():
+    if request.path.startswith("/api/"):
+        ip = (request.headers.get("X-Forwarded-For") or request.remote_addr or "unknown").split(",")[0].strip()
+        now = time.time()
+        bucket = [t for t in _RATE_BUCKETS[ip] if now - t < _RATE_WINDOW_SEC]
+        if len(bucket) >= _RATE_MAX_REQ:
+            _RATE_BUCKETS[ip] = bucket
+            return jsonify({"error": "Rate limit exceeded (30 requests/minute). Please wait a moment."}), 429
+        bucket.append(now)
+        _RATE_BUCKETS[ip] = bucket
+
+
+@app.after_request
+def _add_security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+
+@app.errorhandler(413)
+def _handle_payload_too_large(_err):
+    return jsonify({"error": "Request payload too large (max 512KB)."}), 413
 
 # -- Load spaCy model & SkillExtractor ----------------------------------------
 nlp = None
@@ -1049,9 +1086,9 @@ def _compute_domain_evidence_score(resolved_role: str, experiences_raw, projects
 def parse_and_score():
     try:
         payload          = request.get_json(force=True) or {}
-        resume_text      = payload.get("resume_text", "").strip()
-        job_description  = payload.get("job_description", "").strip()
-        target_job_title = payload.get("target_job_title", "").strip()
+        resume_text      = str(payload.get("resume_text", "")).strip()[:25000]
+        job_description  = str(payload.get("job_description", "")).strip()[:15000]
+        target_job_title = str(payload.get("target_job_title", "")).strip()[:200]
         publications_raw = payload.get("publications", [])
         projects_raw     = payload.get("projects", [])
         experiences_raw  = payload.get("experiences", [])
