@@ -1,5 +1,8 @@
 # Resumiq — AI-Powered Resume Builder & Hybrid ATS Analyzer
 
+**Live Demo:** https://ai-resume-builder-phi-gules.vercel.app  
+**Frontend:** Vercel CDN | **Backends:** Dockerized Express & Flask Microservices on Render
+
 **Resumiq** is a full-stack, 3-tier AI resume builder and ATS optimization platform built with **React 19**, **Node.js/Express**, **Python (Flask)**, **Firebase/Firestore**, and **Google Gemini**.
 
 It combines an interactive drag-and-drop A4 resume workspace with a calibrated **Hybrid ATS Scoring Engine** (structured Job Description extraction + semantic vector embeddings + deterministic content & formatting heuristics) and multi-provider AI writing assistants.
@@ -26,6 +29,12 @@ It combines an interactive drag-and-drop A4 resume workspace with a calibrated *
 * **AI Skills Grouper & Suggester:** Categorizes raw skills into clean groups and recommends missing complementary technologies.
 * **Job Description Matcher & Cover Letter Generator:** Tailors experience bullets to target JDs and drafts tone-adaptive cover letters (Professional, Enthusiastic, Creative, Formal).
 * **Draftbot Chat Assistant:** Context-aware AI career coach with direct access to your active resume.
+
+### Production Security & Performance Engineering
+* **81% Smaller Initial JS Bundle:** Implemented route-level `React.lazy()` + `<Suspense>` code splitting in `src/App.jsx`, cutting the initial bundle from `1,613 kB` (`424 kB` gzip) down to `302 kB` (`91.5 kB` gzip).
+* **API & Quota Protection:** Sliding-window per-IP rate limiting (`30 req/min` on AI/ATS routes, `20 req/min` on OAuth routes) and strict payload caps (`256 KB` Express / `512 KB` Flask) to prevent abuse.
+* **Security Headers & OAuth Hardening:** Enforced `HSTS`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy` across Vercel, Nginx, Express, and Flask; locked OAuth `window.opener.postMessage` to the exact `FRONTEND_URL` origin.
+* **Validated PDF Uploads & Fault Tolerance:** Client-side PDF upload validation (`.pdf` MIME/extension, 5 MB limit, `%PDF-` magic-byte check) plus a global React `ErrorBoundary` and `/api/health` + `/health` endpoints for cloud health checks.
 
 ---
 
