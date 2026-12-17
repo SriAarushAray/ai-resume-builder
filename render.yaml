@@ -1,0 +1,43 @@
+services:
+  # Express Backend (AI workflows + GitHub/LinkedIn OAuth)
+  - type: web
+    name: resumiq-express-api
+    runtime: docker
+    rootDir: server
+    dockerfilePath: ./Dockerfile
+    plan: free
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FRONTEND_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GITHUB_CLIENT_ID
+        sync: false
+      - key: GITHUB_CLIENT_SECRET
+        sync: false
+      - key: GITHUB_REDIRECT_URI
+        sync: false
+      - key: LINKEDIN_CLIENT_ID
+        sync: false
+      - key: LINKEDIN_CLIENT_SECRET
+        sync: false
+      - key: LINKEDIN_REDIRECT_URI
+        sync: false
+
+  # Python Flask Microservice (Hybrid ATS Scorer + Embeddings + Draftbot)
+  - type: web
+    name: resumiq-python-ats
+    runtime: docker
+    rootDir: python_server
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LIGHTCAST_CLIENT_ID
+        sync: false
+      - key: LIGHTCAST_CLIENT_SECRET
+        sync: false

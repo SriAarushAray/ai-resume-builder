@@ -1,0 +1,15 @@
+node_modules
+server/node_modules
+dist
+.git
+.gitignore
+.vscode
+.env
+server/.env
+python_server/.env
+python_server/myenv
+python_server/__pycache__
+**/__pycache__
+*.pyc
+*.log
+todo.text

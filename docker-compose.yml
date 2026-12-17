@@ -1,0 +1,36 @@
+services:
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "3000:80"
+    depends_on:
+      - express-backend
+      - python-ats
+    restart: unless-stopped
+
+  express-backend:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    ports:
+      - "5000:5000"
+    env_file:
+      - ./server/.env
+    environment:
+      - PORT=5000
+      - FRONTEND_URL=http://localhost:3000
+    restart: unless-stopped
+
+  python-ats:
+    build:
+      context: ./python_server
+      dockerfile: Dockerfile
+    ports:
+      - "5001:5001"
+    env_file:
+      - ./.env
+    environment:
+      - PORT=5001
+    restart: unless-stopped

@@ -84,9 +84,10 @@ function Login() {
 
     setIsAuthenticating(true);
 
+    const apiBase = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
     const targetUrl = providerName === "Google"
       ? `/auth/google`
-      : `http://localhost:5000/api/auth/${providerName.toLowerCase()}`;
+      : `${apiBase}/api/auth/${providerName.toLowerCase()}`;
 
     const popup = window.open(
       targetUrl,

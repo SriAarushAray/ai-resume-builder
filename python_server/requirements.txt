@@ -6,3 +6,4 @@ python-dotenv
 thefuzz
 skillNer
 google-generativeai
+gunicorn

@@ -1,0 +1,16 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "https://resumiq-express-api.onrender.com/api/$1"
+    },
+    {
+      "source": "/flask/(.*)",
+      "destination": "https://resumiq-python-ats.onrender.com/$1"
+    },
+    {
+      "source": "/(.*)",
+      "destination": "/index.html"
+    }
+  ]
+}
